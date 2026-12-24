@@ -200,108 +200,114 @@ Initial database scaling will rely on indexing, query optimization, and connecti
 
 ## 5.1 Architecture Overview
 
-The system uses a layered architecture consisting of responsive client applications, a stateless Scheduling API, PostgreSQL, an optional Redis cache, a durable message queue, and independent background workers.
+The system uses a layered architecture with responsive client applications, a stateless Scheduling API, PostgreSQL, optional Redis caching, a durable message queue, and background workers.
 
-Synchronous booking operations are separated from asynchronous email and calendar operations. This prevents temporary external-provider failures from blocking interview bookings.
+Synchronous booking operations are separated from asynchronous email and calendar operations. This ensures external-provider failures do not block core scheduling.
 
-The editable diagram is available at `diagrams/architecture.mmd`, and the exported image is at `diagrams/architecture.svg`.
+The architecture diagram is available at `diagrams/architecture.mmd`, with its exported image at `diagrams/architecture.svg`.
 
 ## 5.2 Client Applications
 
-The system supports three user types:
+The responsive web and mobile interfaces support three user types:
 
-- **Candidates:** Review proposed slots and select an interview time using mobile or web applications.
-- **Recruiters:** Create interview requests, propose slots, manage interviews, and view dashboards.
-- **Hiring managers:** Confirm interview selections and manage authorized scheduling changes.
+- **Candidates:** Review proposed slots and select an interview time.
+- **Recruiters:** Create interview requests, propose slots, and manage interviews through a dashboard.
+- **Hiring managers:** Confirm selected interview times and perform authorized scheduling changes.
 
-The interface is responsive for mobile devices. All backend communication uses HTTPS.
+All backend communication uses HTTPS.
 
 ## 5.3 CDN
 
-A Content Delivery Network (CDN) serves static frontend assets such as JavaScript, CSS, and images. This reduces repeated requests to application servers and improves loading performance across geographic locations.
+A Content Delivery Network (CDN) serves static frontend assets such as JavaScript, CSS, and images. This reduces application-server load and improves content delivery.
 
-Dynamic booking and authenticated user data are not publicly cached.
+Authenticated user data and dynamic booking operations are not publicly cached.
 
 ## 5.4 Load Balancer and API Gateway
 
-An HTTPS load balancer distributes requests across healthy Scheduling API instances. The API gateway provides a central entry point for authentication, rate limiting, request-size limits, and routing.
+An HTTPS load balancer distributes requests across healthy Scheduling API instances.
 
-Health checks remove unhealthy instances from traffic. Multiple instances avoid dependence on a single application server.
+The API gateway provides authentication, rate limiting, request-size limits, and request routing. Health checks prevent unhealthy application instances from receiving traffic.
 
 ## 5.5 Scheduling API
 
-The stateless Scheduling API implements the main business logic:
+The stateless Scheduling API handles the core business operations:
 
-- Create interview requests and up to five proposed slots.
+- Create interview requests and propose up to five slots.
 - Process candidate selections and hiring manager confirmations.
 - Validate permissions and scheduling conflicts.
 - Reschedule and cancel interviews.
-- Return interview information for recruiter dashboards.
+- Provide interview information for recruiter dashboards.
 
-The API keeps database transactions short and does not wait for external email or calendar providers before responding. Stateless instances can scale horizontally as traffic increases.
+Database transactions are kept short. The API does not wait for external email or calendar providers before responding. Multiple stateless instances can scale horizontally.
 
 ## 5.6 PostgreSQL Database
 
-PostgreSQL is the system of record for interviews, proposed slots, participants, reminders, idempotency keys, audit events, calendar synchronization status, and outbox events.
+PostgreSQL is the system of record for interview requests, slots, interviews, participants, reminders, idempotency keys, audit events, calendar synchronization, and outbox events.
 
-It is selected for relational data, transactions, foreign keys, and strong consistency. A highly available primary with a standby replica in a separate availability zone supports availability. Automated backups and point-in-time recovery support disaster recovery.
+Transactions, foreign keys, and exclusion constraints enforce data integrity and prevent overlapping bookings.
 
-Booking and conflict decisions always use the primary database. A read replica may be added later for reporting if read traffic grows.
+A highly available primary and standby replica in separate availability zones support recovery. Automated backups and point-in-time recovery provide additional protection.
+
+All booking and conflict decisions use the primary database. A read replica may be introduced later if reporting traffic increases.
 
 ## 5.7 Redis Cache
 
-Redis is an optional cache for recruiter dashboard summaries and recently viewed interviews. It reduces repeated database reads.
+Redis optionally caches recruiter dashboard summaries and recently viewed interviews to reduce repeated database reads.
 
-Cached data is never authoritative for booking availability or conflict checks; PostgreSQL remains the source of truth. Short expiration times and invalidation after scheduling changes limit stale results. If Redis is unavailable, the application reads from PostgreSQL.
+Cached information is never authoritative for booking availability or conflict checks. PostgreSQL remains the source of truth.
+
+Short expiration periods and invalidation after scheduling changes limit stale data. If Redis becomes unavailable, the application reads directly from PostgreSQL.
 
 ## 5.8 Transactional Outbox
 
-The transactional outbox prevents database updates and message publication from becoming inconsistent.
+The transactional outbox keeps database changes and event publication consistent.
 
-When an interview changes, the Scheduling API writes both the database update and an outbox event in the same PostgreSQL transaction. A separate relay publishes unpublished events to the durable queue.
+When an interview changes, the Scheduling API writes the business update and corresponding outbox event in the same PostgreSQL transaction.
 
-The relay retries after failures. Because an event may be published more than once, downstream workers must be idempotent.
+A separate relay publishes unpublished events to the durable queue and retries after failures. Events may be delivered more than once, so downstream workers must be idempotent.
 
 ## 5.9 Durable Message Queue
 
-The durable queue holds asynchronous tasks for interview confirmations, rescheduling, cancellations, reminders, email notifications, and calendar synchronization.
+The durable queue holds asynchronous tasks for confirmations, rescheduling, cancellations, reminders, email notifications, and calendar synchronization.
 
-It separates background processing from API requests. If a provider is unavailable, tasks remain available for retry. Repeatedly failing messages move to a dead-letter queue for investigation and controlled replay.
+It separates background processing from API requests. Tasks remain available for retry during temporary provider failures.
+
+Messages that repeatedly fail are moved to a dead-letter queue for investigation and controlled replay.
 
 ## 5.10 Background Workers
 
-Three worker types process asynchronous tasks:
+Three worker types handle asynchronous processing:
 
 - **Reminder Scheduler:** Finds reminders approaching their due time and publishes delivery tasks.
-- **Email Workers:** Send confirmations, reminders, rescheduling notices, and cancellation notifications. They use retries with exponential backoff and random jitter.
+- **Email Workers:** Send confirmations, reminders, rescheduling notices, and cancellation notifications using retries with exponential backoff and random jitter.
 - **Calendar Workers:** Create, update, or cancel external calendar events and record synchronization status.
 
 Workers scale independently based on queue depth and the age of the oldest pending message.
 
 ## 5.11 External Email and Calendar Providers
 
-Separate provider adapters handle email and calendar integrations, keeping provider-specific logic outside the scheduling business logic.
+Provider adapters isolate email and calendar-specific integration logic from scheduling business logic.
 
-Provider calls use timeouts, retries, and circuit breakers. If a provider is unavailable, the interview remains safely stored in PostgreSQL and the background task is retried.
+Provider calls use timeouts, retries, and circuit breakers. If a provider is unavailable, interview data remains safely stored in PostgreSQL while background tasks are retried.
 
-The interface can show a status such as **"Interview confirmed — calendar invitation pending"** until synchronization succeeds.
+The interface can display a status such as **"Interview confirmed — calendar invitation pending"** until synchronization succeeds.
 
 ## 5.12 Request Flow
 
 A typical interview booking follows this sequence:
 
 1. The recruiter creates an interview request and proposes available slots.
-2. The candidate selects a slot.
-3. The Scheduling API validates permissions and the request.
-4. PostgreSQL checks conflicts and reserves the time within a transaction.
-5. The same transaction records an outbox event.
-6. The API returns the booking status without waiting for external providers.
-7. The outbox relay publishes the event to the durable queue.
-8. Email and calendar workers process their tasks.
-9. The hiring manager confirms the interview when required.
+2. The candidate selects one of the proposed slots.
+3. The Scheduling API validates the request and participant permissions.
+4. PostgreSQL checks scheduling conflicts and records the selected slot as awaiting confirmation within a transaction.
+5. The hiring manager confirms the selected interview time.
+6. PostgreSQL updates the interview status to confirmed and writes an outbox event in the same transaction.
+7. The API returns the confirmed booking status without waiting for external providers.
+8. The outbox relay publishes the event to the durable queue.
+9. Email and calendar workers process invitations and calendar synchronization.
 10. The system schedules reminders for the candidate, recruiter, and hiring manager.
 
-This design keeps the booking path short while allowing notifications and calendar synchronization to recover independently from temporary failures.# 6. Database Design
+This design keeps booking operations independent of external providers while allowing notifications and calendar synchronization to recover from temporary failures.
 
 ## 6.1 Database Selection
 
