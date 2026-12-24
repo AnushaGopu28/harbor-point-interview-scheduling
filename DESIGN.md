@@ -643,22 +643,26 @@ Together, these constraints protect candidate, hiring manager, and recruiter sch
 
 ## 6.5 Booking Transaction
 
-The booking transaction performs the following operations:
+The booking transaction ensures that an interview reservation, its status changes, and its corresponding events are saved consistently.
 
-1. Validate the authenticated user's permissions.
-2. Check the idempotency key.
-3. Validate that the proposed slot belongs to the correct interview request.
-4. Create or update the interview reservation.
-5. Let PostgreSQL enforce the overlap constraints.
-6. Update the selected slot and request status.
-7. Insert the appropriate outbox event.
-8. Insert an audit event.
-9. Commit the transaction.
+The Scheduling API performs the following operations:
 
-If any required operation fails, the transaction rolls back.
+1. Authenticate the user and validate their permissions.
+2. Check the idempotency key. If the same key and request payload were already processed, return the original result. If the key is reused with a different payload, return HTTP `409 Conflict`.
+3. Begin a PostgreSQL transaction.
+4. Lock the interview request and selected proposed slot using `SELECT ... FOR UPDATE` to prevent concurrent changes.
+5. Verify that the proposed slot belongs to the request and is still available.
+6. Create or update the interview reservation.
+7. Let PostgreSQL exclusion constraints enforce candidate, hiring manager, and recruiter scheduling rules.
+8. Mark the selected slot as selected and update the interview request status.
+9. Insert the outbox event and audit event within the same transaction.
+10. Store the idempotency result and commit the transaction.
 
-This ensures that the interview record and its corresponding outbox event are saved together.
+If any required database operation fails, the transaction rolls back. The API maps scheduling conflicts to HTTP `409 Conflict` and returns the original result for valid duplicate retries.
 
+The transactional outbox ensures that the interview change and the event to be published cannot become inconsistent. A separate relay publishes committed events to the durable message queue after the transaction completes.
+
+External email and calendar calls are not made inside the database transaction. This keeps transactions short and prevents slow external providers from delaying booking operations.
 # 7. Time Zones, Reminders, and Calendar Synchronization
 
 ## 7.1 Handling Multiple Time Zones
