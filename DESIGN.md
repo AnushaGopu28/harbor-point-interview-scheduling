@@ -530,36 +530,41 @@ The three most important queries are:
 
 **Query 1: Recruiter upcoming interviews**
 
-Recruiters need to see upcoming interviews for their jobs.
+Recruiters need to retrieve upcoming interviews assigned to them.
 
-Index:
+```sql
+CREATE INDEX idx_interviews_recruiter_upcoming
+ON interviews (recruiter_id, starts_at_utc)
+WHERE status IN ('pending_confirmation', 'confirmed');
+```
 
-`(recruiter_id, starts_at_utc)`
-
-A partial index should include only active interviews, such as pending confirmation and confirmed interviews.
+The recruiter ID is the leading column because the query filters by recruiter. The start time supports sorting and filtering upcoming interviews. The partial condition excludes inactive interviews.
 
 **Query 2: Candidate upcoming interviews**
 
-Candidates need to see their upcoming interviews.
+Candidates need to retrieve their upcoming interviews.
 
-Index:
+```sql
+CREATE INDEX idx_interviews_candidate_upcoming
+ON interviews (candidate_id, starts_at_utc)
+WHERE status IN ('pending_confirmation', 'confirmed');
+```
 
-`(candidate_id, starts_at_utc)`
-
-This index should also use a partial condition for active interviews.
+This index supports candidate-specific lookups and upcoming interview ordering.
 
 **Query 3: Due reminders**
 
-Workers need to find reminders that are ready for delivery.
+Background workers need to find pending reminders whose delivery time has arrived.
 
-Index:
+```sql
+CREATE INDEX idx_reminders_due
+ON reminders (due_at_utc)
+WHERE status = 'pending';
+```
 
-`(due_at_utc)`
+The partial index reduces the number of reminder records workers must examine.
 
-A partial index on pending reminders reduces the amount of data the worker must examine.
-
-Additional indexes will support foreign keys and common lookup operations. Index usage and query plans will be reviewed with PostgreSQL `EXPLAIN ANALYZE`.
-
+Additional indexes will support foreign-key lookups and other common operations. Indexes will be reviewed using PostgreSQL `EXPLAIN ANALYZE` with representative query workloads. Indexes improve read performance but add storage and write overhead, so unnecessary indexes will be avoided.
 ### 6.4 Preventing Double Booking
 
 Preventing overlapping interviews is a critical correctness requirement. Two booking requests may arrive at nearly the same time, so checking availability only in application code is not sufficient. Both requests could see the same slot as available and attempt to reserve it.
