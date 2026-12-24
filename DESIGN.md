@@ -761,6 +761,8 @@ The worker records the provider's message identifier and delivery status.
 
 Where provider idempotency or delivery lookup is unavailable, the system provides at-least-once processing and accepts that a rare duplicate email may occur. This limitation is monitored and documented rather than promising impossible guarantees.
 
+The database enforces this using `UNIQUE (interview_id, participant_id, reminder_type, interview_version)`, ensuring that each participant receives only one logical reminder of each type for a particular interview version.
+
 ## 7.5 Worker Processing and Recovery
 
 Workers process due reminders using short database transactions.
