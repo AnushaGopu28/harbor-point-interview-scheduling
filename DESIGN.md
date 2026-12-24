@@ -507,6 +507,21 @@ Records important scheduling actions.
 
 Audit records support troubleshooting, accountability, and investigation of scheduling changes.
 
+### Relationship and Data Integrity Constraints
+
+PostgreSQL foreign keys enforce relationships between interview requests, proposed slots, interviews, participants, reminders, calendar synchronization records, and audit events.
+
+Additional database constraints protect data integrity:
+
+- Each interview request can produce at most one interview.
+- A proposed slot can be selected by at most one interview.
+- Each interview can have only one participant record for a given user.
+- Each interview can have only one calendar synchronization record per provider.
+- The combination of actor ID, operation, and idempotency key must be unique.
+- Reminder uniqueness is enforced using the interview ID, participant ID, reminder type, and interview version.
+
+The application validates that a request contains no more than five proposed slots. Slot creation is performed transactionally while locking the parent interview request, preventing concurrent requests from exceeding the limit.
+
 ## 6.3 Important Database Indexes
 
 Indexes improve query performance by reducing the number of rows PostgreSQL must scan.
