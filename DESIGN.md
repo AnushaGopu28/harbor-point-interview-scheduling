@@ -663,6 +663,7 @@ If any required database operation fails, the transaction rolls back. The API ma
 The transactional outbox ensures that the interview change and the event to be published cannot become inconsistent. A separate relay publishes committed events to the durable message queue after the transaction completes.
 
 External email and calendar calls are not made inside the database transaction. This keeps transactions short and prevents slow external providers from delaying booking operations.
+
 # 7. Time Zones, Reminders, and Calendar Synchronization
 
 ## 7.1 Handling Multiple Time Zones
@@ -700,6 +701,8 @@ The application must use a time-zone-aware library and IANA time-zone database r
 When a user enters an ambiguous or nonexistent local time, the application must ask for clarification or apply a clearly documented selection rule.
 
 The stored UTC instant remains the authoritative interview time.
+
+For an ambiguous local time during the daylight saving time fall-back transition, the application presents both valid time choices with their UTC offsets and asks the user to select one. For a nonexistent local time during the spring-forward transition, the application rejects the time and asks the user to choose another valid time. Once selected, the resolved UTC instant is stored as the authoritative interview time.
 
 ## 7.3 Reminder Scheduling
 
@@ -772,6 +775,8 @@ Those records can be safely retried according to the provider's idempotency capa
 
 Temporary failures use exponential backoff with random jitter. Repeated failures move to a dead-letter queue for investigation.
 
+Each claimed reminder has a `lease_expires_at` timestamp. Workers set this timestamp when claiming a reminder and renew it when necessary. A recovery process periodically finds reminders still marked as processing whose lease has expired and returns eligible records to pending status for retry. This prevents reminders from remaining stuck indefinitely after a worker crash.
+
 ## 7.6 Rescheduling an Interview
 
 Rescheduling must update the interview and its reminders consistently.
@@ -823,6 +828,8 @@ Before applying a task, the worker checks that the event is still relevant to th
 
 This prevents an older rescheduling task from overwriting a newer interview time.
 
+Calendar operations use a stable idempotency key based on the interview ID, operation type, and interview version. Where supported, the provider's idempotency mechanism or an existing-event lookup prevents retries from creating duplicate calendar events. The worker records the external event ID after successful creation and uses it for later updates or cancellation.
+
 ## 7.9 Calendar Provider Outages
 
 Calendar providers are external dependencies and may become temporarily unavailable.
@@ -855,6 +862,7 @@ The design uses database transactions, durable queues, retries, idempotency, tim
 | Email provider outage | Bookings continue to work. Emails remain pending. | Retry delivery with exponential backoff and jitter. |
 | Calendar provider outage | Interview remains confirmed in PostgreSQL. Calendar status shows pending or failed. | Retry synchronization and reconcile external events after recovery. |
 | Background worker crashes | Unfinished tasks remain recoverable through queue or database state. | Expired processing leases are reclaimed and tasks are retried. |
+| Outbox relay crashes before publishing an event | The event remains stored in PostgreSQL with no publication timestamp. | The relay restarts, finds unpublished outbox events, and retries publication. Duplicate publications are handled through consumer idempotency. |
 | Worker crashes after email submission | Delivery outcome may be uncertain. | Use provider idempotency or message lookup where supported; otherwise accept possible rare duplicates. |
 | PostgreSQL primary failure | New booking operations may temporarily become unavailable during failover. | Promote the standby database, verify recovery, and restore application traffic. |
 | Duplicate booking request | The same operation must not create multiple interviews. | Use idempotency keys and return the original result for a matching retry. |
@@ -900,6 +908,7 @@ If the primary database becomes unavailable:
 
 1. Database health monitoring detects the failure.
 2. The database failover process promotes the standby when safe.
+Before promoting the standby, the failover process must ensure that the old primary is isolated or fenced so that both databases cannot accept writes simultaneously. This prevents split-brain conditions and conflicting database histories. After failover, the recovered old primary must be resynchronized before it can rejoin as a standby.
 3. The application reconnects using the database service endpoint.
 4. Health checks verify that booking transactions work.
 5. Traffic is restored gradually.
@@ -990,6 +999,8 @@ The system will use automated alerts for important production problems.
 The booking availability SLO is 99.9%, which permits approximately 43.8 minutes of unavailability in a 30.4-day month.
 
 The team will also monitor error-budget burn rate. A burn rate of 14.4 times the normal budget consumption rate, sustained over the configured alert window, indicates a serious reliability problem and should trigger urgent investigation.
+
+The booking availability alert will use a multi-window burn-rate policy. For example, a 14.4x burn rate sustained over both a 5-minute and a 1-hour window triggers a critical page. This helps detect rapid reliability degradation while reducing alerts caused by brief traffic spikes. The team will also review slower burn rates to identify gradual consumption of the monthly error budget.
 
 ## 9.4 Heartbeat Monitoring
 
