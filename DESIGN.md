@@ -309,192 +309,52 @@ A typical interview booking follows this sequence:
 
 This design keeps booking operations independent of external providers while allowing notifications and calendar synchronization to recover from temporary failures.
 
+# 6. Database Design
+
 ## 6.1 Database Selection
 
-PostgreSQL will be the primary database and the system of record for the interview scheduling service.
+PostgreSQL is the primary database and system of record for interview scheduling.
 
-A relational database is appropriate because the system contains related entities such as interviews, participants, proposed slots, reminders, and audit events.
+It supports ACID transactions, foreign keys, unique constraints, row-level locking, and exclusion constraints. These features are important for maintaining scheduling consistency and preventing overlapping interviews.
 
-PostgreSQL provides:
-
-- ACID transactions.
-- Foreign key relationships.
-- Unique constraints.
-- Indexes for frequently accessed records.
-- Row-level locking.
-- Range types and exclusion constraints for preventing overlapping bookings.
-
-The system will initially use one primary PostgreSQL database with a highly available standby replica. Database sharding is unnecessary for the estimated initial workload.
+The initial deployment uses a highly available primary database and a standby replica. Sharding is unnecessary for the estimated workload.
 
 ## 6.2 Main Database Tables
 
-### 1. interview_requests
+The database uses nine main tables:
 
-Stores the original interview request created by a recruiter.
-
-| Column | Type | Description |
+| Table | Purpose | Important fields |
 |---|---|---|
-| request_id | UUID | Primary key |
-| job_id | UUID | Related job |
-| recruiter_id | UUID | Recruiter who created the request |
-| candidate_id | UUID | Candidate invited to interview |
-| hiring_manager_id | UUID | Client hiring manager |
-| status | VARCHAR | Proposed, selected, confirmed, cancelled, or expired |
-| created_at | TIMESTAMPTZ | Creation timestamp |
-| updated_at | TIMESTAMPTZ | Last update timestamp |
+| `interview_requests` | Stores recruiter-created requests. | `request_id`, `job_id`, `recruiter_id`, `candidate_id`, `hiring_manager_id`, `status`, timestamps |
+| `proposed_slots` | Stores available times proposed by recruiters. | `slot_id`, `request_id`, `starts_at_utc`, `ends_at_utc`, `status` |
+| `interviews` | Stores selected and confirmed interviews. | `interview_id`, `request_id`, `selected_slot_id`, participant IDs, start/end times, `status`, `version` |
+| `interview_participants` | Stores participant roles and time zones. | `participant_id`, `interview_id`, `user_id`, `role`, `timezone` |
+| `reminders` | Tracks scheduled reminder deliveries. | `reminder_id`, `interview_id`, `participant_id`, `reminder_type`, `interview_version`, `due_at_utc`, `status`, `idempotency_key` |
+| `calendar_sync` | Tracks external calendar synchronization. | `sync_id`, `interview_id`, `provider`, `external_event_id`, `sync_status`, `last_attempt_at` |
+| `outbox_events` | Stores events awaiting queue publication. | `event_id`, `aggregate_id`, `event_type`, `payload`, `created_at`, `published_at` |
+| `idempotency_keys` | Prevents duplicate API operations. | `idempotency_key`, `actor_id`, `operation`, `request_hash`, `response_reference`, `created_at` |
+| `audit_events` | Records important scheduling actions. | `audit_id`, `interview_id`, `actor_id`, `action`, `details`, `created_at` |
 
-### 2. proposed_slots
+Primary keys use UUIDs, and timestamps use PostgreSQL `TIMESTAMPTZ`. Foreign keys maintain relationships between requests, interviews, participants, reminders, and related records.
 
-Stores the available interview times proposed by a recruiter.
+The `interviews.version` field increases when important interview details change. Background workers use it to identify outdated tasks after rescheduling.
 
-| Column | Type | Description |
-|---|---|---|
-| slot_id | UUID | Primary key |
-| request_id | UUID | Related interview request |
-| starts_at_utc | TIMESTAMPTZ | Proposed start time |
-| ends_at_utc | TIMESTAMPTZ | Proposed end time |
-| status | VARCHAR | Available, selected, or expired |
-| created_at | TIMESTAMPTZ | Creation timestamp |
+Important integrity rules include:
 
-A request can have up to five proposed slots. The application validates this limit when creating the request.
-
-### 3. interviews
-
-Stores the selected and confirmed interview details.
-
-| Column | Type | Description |
-|---|---|---|
-| interview_id | UUID | Primary key |
-| request_id | UUID | Related interview request |
-| selected_slot_id | UUID | Selected proposed slot |
-| recruiter_id | UUID | Recruiter |
-| candidate_id | UUID | Candidate |
-| hiring_manager_id | UUID | Hiring manager |
-| starts_at_utc | TIMESTAMPTZ | Interview start |
-| ends_at_utc | TIMESTAMPTZ | Interview end |
-| status | VARCHAR | Pending confirmation, confirmed, cancelled, completed |
-| version | INTEGER | Version used to detect stale background tasks |
-| created_at | TIMESTAMPTZ | Creation timestamp |
-| updated_at | TIMESTAMPTZ | Last update timestamp |
-
-The version number increases whenever an interview is rescheduled or its important state changes. Background workers can use it to avoid processing outdated tasks.
-
-### 4. interview_participants
-
-Stores participant details and their preferred time-zone information.
-
-| Column | Type | Description |
-|---|---|---|
-| participant_id | UUID | Primary key |
-| interview_id | UUID | Related interview |
-| user_id | UUID | Platform user |
-| role | VARCHAR | Candidate, recruiter, or hiring manager |
-| timezone | VARCHAR | IANA time-zone identifier |
-| created_at | TIMESTAMPTZ | Creation timestamp |
-
-Examples of time-zone identifiers include `America/New_York` and `America/Los_Angeles`.
-
-### 5. reminders
-
-Stores scheduled reminder records.
-
-| Column | Type | Description |
-|---|---|---|
-| reminder_id | UUID | Primary key |
-| interview_id | UUID | Related interview |
-| participant_id | UUID | Reminder recipient |
-| reminder_type | VARCHAR | 24-hour or 1-hour |
-| `interview_version` | INTEGER | Interview version for which this reminder was created. |
-| due_at_utc | TIMESTAMPTZ | Reminder delivery time |
-| status | VARCHAR | Pending, processing, sent, cancelled, or failed |
-| idempotency_key | VARCHAR | Unique delivery key |
-| created_at | TIMESTAMPTZ | Creation timestamp |
-
-A unique constraint on the interview, participant, reminder type, and interview version prevents duplicate logical reminders for the same version.
-
-### 6. calendar_sync
-
-Tracks external calendar synchronization.
-
-| Column | Type | Description |
-|---|---|---|
-| sync_id | UUID | Primary key |
-| interview_id | UUID | Related interview |
-| provider | VARCHAR | Calendar provider |
-| external_event_id | VARCHAR | Event identifier returned by provider |
-| sync_status | VARCHAR | Pending, synced, failed, or cancelled |
-| last_attempt_at | TIMESTAMPTZ | Last synchronization attempt |
-| updated_at | TIMESTAMPTZ | Last update timestamp |
-
-### 7. outbox_events
-
-Stores events that must be published to the message queue.
-
-| Column | Type | Description |
-|---|---|---|
-| event_id | UUID | Primary key |
-| aggregate_id | UUID | Related interview or request |
-| event_type | VARCHAR | Event name |
-| payload | JSONB | Event details |
-| created_at | TIMESTAMPTZ | Event creation time |
-| published_at | TIMESTAMPTZ | Publication time, nullable |
-
-### 8. idempotency_keys
-
-Prevents repeated requests from creating duplicate operations.
-
-| Column | Type | Description |
-|---|---|---|
-| idempotency_key | VARCHAR | Unique request key |
-| actor_id | UUID | User who made the request |
-| operation | VARCHAR | Booking, confirmation, reschedule, or cancellation |
-| request_hash | VARCHAR | Hash of the request payload |
-| response_reference | UUID | Reference to the original result |
-| created_at | TIMESTAMPTZ | Creation timestamp |
-
-The combination of actor, operation, and idempotency key must be unique.
-
-If a client retries a request using the same key and the same request body, the API returns the original result. If the same key is reused with a different request body, the API returns a conflict response.
-
-### 9. audit_events
-
-Records important scheduling actions.
-
-| Column | Type | Description |
-|---|---|---|
-| audit_id | UUID | Primary key |
-| interview_id | UUID | Related interview |
-| actor_id | UUID | User who performed the action |
-| action | VARCHAR | Created, selected, confirmed, rescheduled, or cancelled |
-| details | JSONB | Relevant change details |
-| created_at | TIMESTAMPTZ | Event timestamp |
-
-Audit records support troubleshooting, accountability, and investigation of scheduling changes.
-
-### Relationship and Data Integrity Constraints
-
-PostgreSQL foreign keys enforce relationships between interview requests, proposed slots, interviews, participants, reminders, calendar synchronization records, and audit events.
-
-Additional database constraints protect data integrity:
-
-- Each interview request can produce at most one interview.
+- Each request produces at most one interview.
 - A proposed slot can be selected by at most one interview.
-- Each interview can have only one participant record for a given user.
-- Each interview can have only one calendar synchronization record per provider.
-- The combination of actor ID, operation, and idempotency key must be unique.
-- Reminder uniqueness is enforced using the interview ID, participant ID, reminder type, and interview version.
+- Each interview has only one participant record per user.
+- Each interview has at most one calendar synchronization record per provider.
+- The actor, operation, and idempotency key combination must be unique.
+- Reminder uniqueness is enforced by interview, participant, reminder type, and interview version.
 
-The application validates that a request contains no more than five proposed slots. Slot creation is performed transactionally while locking the parent interview request, preventing concurrent requests from exceeding the limit.
+The application limits each request to five proposed slots. Slot creation locks the parent request within a transaction so concurrent requests cannot exceed this limit.
 
 ## 6.3 Important Database Indexes
 
-Indexes improve query performance by reducing the number of rows PostgreSQL must scan.
+Indexes support the system's most frequent queries.
 
-The three most important queries are:
-
-**Query 1: Recruiter upcoming interviews**
-
-Recruiters need to retrieve upcoming interviews assigned to them.
+**Recruiter upcoming interviews:**
 
 ```sql
 CREATE INDEX idx_interviews_recruiter_upcoming
@@ -502,11 +362,7 @@ ON interviews (recruiter_id, starts_at_utc)
 WHERE status IN ('pending_confirmation', 'confirmed');
 ```
 
-The recruiter ID is the leading column because the query filters by recruiter. The start time supports sorting and filtering upcoming interviews. The partial condition excludes inactive interviews.
-
-**Query 2: Candidate upcoming interviews**
-
-Candidates need to retrieve their upcoming interviews.
+**Candidate upcoming interviews:**
 
 ```sql
 CREATE INDEX idx_interviews_candidate_upcoming
@@ -514,11 +370,7 @@ ON interviews (candidate_id, starts_at_utc)
 WHERE status IN ('pending_confirmation', 'confirmed');
 ```
 
-This index supports candidate-specific lookups and upcoming interview ordering.
-
-**Query 3: Due reminders**
-
-Background workers need to find pending reminders whose delivery time has arrived.
+**Due reminders:**
 
 ```sql
 CREATE INDEX idx_reminders_due
@@ -526,15 +378,15 @@ ON reminders (due_at_utc)
 WHERE status = 'pending';
 ```
 
-The partial index reduces the number of reminder records workers must examine.
+Additional indexes support foreign-key lookups and other frequent queries. The team will use PostgreSQL `EXPLAIN ANALYZE` with representative workloads to evaluate query performance.
 
-Additional indexes will support foreign-key lookups and other common operations. Indexes will be reviewed using PostgreSQL `EXPLAIN ANALYZE` with representative query workloads. Indexes improve read performance but add storage and write overhead, so unnecessary indexes will be avoided.
+Indexes improve reads but add storage and write overhead, so unnecessary indexes should be avoided.
 
-### 6.4 Preventing Double Booking
+## 6.4 Preventing Double Booking
 
-Preventing overlapping interviews is a critical correctness requirement. Two booking requests may arrive at nearly the same time, so checking availability only in application code is not sufficient. Both requests could see the same slot as available and attempt to reserve it.
+Application-level availability checks are insufficient because concurrent requests may both see the same time as available.
 
-PostgreSQL will enforce this rule using an exclusion constraint. The database will reject a booking if it overlaps another active interview for the same candidate or hiring manager.
+PostgreSQL therefore enforces scheduling conflicts through exclusion constraints.
 
 First, enable the `btree_gist` extension and create a generated time-range column:
 
@@ -548,9 +400,9 @@ GENERATED ALWAYS AS (
 ) STORED;
 ```
 
-The `interview_period` column is automatically calculated from the interview start and end times. The `[)` range includes the start time but excludes the end time, allowing two interviews to happen back-to-back without being considered overlapping.
+The `[)` range includes the start but excludes the end, allowing back-to-back interviews without treating them as overlapping.
 
-Next, add exclusion constraints:
+The database then prevents overlapping active interviews for candidates, hiring managers, and recruiters:
 
 ```sql
 ALTER TABLE interviews
@@ -568,15 +420,19 @@ EXCLUDE USING gist (
     interview_period WITH &&
 )
 WHERE (status IN ('pending_confirmation', 'confirmed'));
+
+ALTER TABLE interviews
+ADD CONSTRAINT no_recruiter_overlap
+EXCLUDE USING gist (
+    recruiter_id WITH =,
+    interview_period WITH &&
+)
+WHERE (status IN ('pending_confirmation', 'confirmed'));
 ```
 
-The first constraint prevents a candidate from having overlapping active interviews. The second prevents a hiring manager from being scheduled for overlapping active interviews.
+The `&&` operator detects overlapping time ranges. The constraints apply to pending-confirmation and confirmed interviews, preventing conflicts throughout the booking process.
 
-If two requests attempt to reserve conflicting times simultaneously, PostgreSQL enforces the constraints and rejects one of them. The scheduling API catches the database conflict and returns HTTP `409 Conflict`, asking the user to select another time.
-
-This makes the database, rather than an application-level availability check, the final authority for preventing double booking. The team must also verify that the managed PostgreSQL service supports the `btree_gist` extension before deployment.
-
-Also enforce valid scheduling data with `NOT NULL` and `CHECK` constraints:
+Additional constraints validate required fields and interview duration:
 
 ```sql
 ALTER TABLE interviews
@@ -591,42 +447,32 @@ ADD CONSTRAINT valid_interview_duration
 CHECK (ends_at_utc > starts_at_utc);
 ```
 
-To prevent recruiters from being assigned overlapping interviews, add a third exclusion constraint:
+If concurrent requests attempt conflicting bookings, PostgreSQL rejects one of them. The API catches the database conflict and returns HTTP `409 Conflict`, asking the user to choose another time.
 
-```sql
-ALTER TABLE interviews
-ADD CONSTRAINT no_recruiter_overlap
-EXCLUDE USING gist (
-    recruiter_id WITH =,
-    interview_period WITH &&
-)
-WHERE (status IN ('pending_confirmation', 'confirmed'));
-```
-
-Together, these constraints protect candidate, hiring manager, and recruiter schedules at the database level.
+The managed PostgreSQL service must support `btree_gist`, and this extension must be verified before deployment.
 
 ## 6.5 Booking Transaction
 
-The booking transaction ensures that an interview reservation, its status changes, and its corresponding events are saved consistently.
+The booking transaction ensures that interview changes, status updates, audit records, and events are saved consistently.
 
-The Scheduling API performs the following operations:
+The Scheduling API follows this process:
 
-1. Authenticate the user and validate their permissions.
-2. Check the idempotency key. If the same key and request payload were already processed, return the original result. If the key is reused with a different payload, return HTTP `409 Conflict`.
+1. Authenticate the user and validate permissions.
+2. Check the idempotency key. Return the original result for a matching retry; reject reuse with a different payload using HTTP `409 Conflict`.
 3. Begin a PostgreSQL transaction.
-4. Lock the interview request and selected proposed slot using `SELECT ... FOR UPDATE` to prevent concurrent changes.
-5. Verify that the proposed slot belongs to the request and is still available.
+4. Lock the interview request and selected proposed slot using `SELECT ... FOR UPDATE`.
+5. Verify that the slot belongs to the request and remains available.
 6. Create or update the interview reservation.
-7. Let PostgreSQL exclusion constraints enforce candidate, hiring manager, and recruiter scheduling rules.
-8. Mark the selected slot as selected and update the interview request status.
-9. Insert the outbox event and audit event within the same transaction.
-10. Store the idempotency result and commit the transaction.
+7. Let PostgreSQL exclusion constraints enforce candidate, hiring manager, and recruiter conflict rules.
+8. Update the selected slot and interview request status.
+9. Insert the outbox event and audit event in the same transaction.
+10. Store the idempotency result and commit.
 
-If any required database operation fails, the transaction rolls back. The API maps scheduling conflicts to HTTP `409 Conflict` and returns the original result for valid duplicate retries.
+If a required database operation fails, the transaction rolls back. Scheduling conflicts are returned as HTTP `409 Conflict`.
 
-The transactional outbox ensures that the interview change and the event to be published cannot become inconsistent. A separate relay publishes committed events to the durable message queue after the transaction completes.
+The transactional outbox ensures that committed interview changes have corresponding events ready for publication. A separate relay publishes those events to the durable queue after the transaction completes.
 
-External email and calendar calls are not made inside the database transaction. This keeps transactions short and prevents slow external providers from delaying booking operations.
+External email and calendar calls never occur inside the booking transaction. This keeps database transactions short and prevents slow external services from delaying scheduling operations.
 
 # 7. Time Zones, Reminders, and Calendar Synchronization
 
