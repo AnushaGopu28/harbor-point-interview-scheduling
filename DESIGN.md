@@ -10,233 +10,191 @@
 
 # 1. Executive Overview
 
-Harbor Point Staffing wants to introduce an interview scheduling feature into its existing Harbor Point Jobs platform. The feature will allow recruiters to propose interview times, candidates to select a suitable time, and client hiring managers to confirm the selection.
+Harbor Point Staffing plans to introduce interview scheduling into its Harbor Point Jobs platform. Recruiters will propose interview times, candidates will select a suitable slot, and client hiring managers will confirm the selection.
 
-After confirmation, the system will coordinate calendar invitations and reminders for the recruiter, candidate, and hiring manager. Users with the correct permissions must also be able to reschedule or cancel interviews. Recruiters need a central page where they can view interviews associated with their jobs.
+After confirmation, the system will coordinate calendar invitations and reminders for all three participants. Authorized users can also reschedule or cancel interviews, while recruiters can view their interviews through a centralized dashboard.
 
-This design proposes a reliable, scalable scheduling system using a stateless application service, PostgreSQL as the primary source of truth, and asynchronous background workers for reminders, email, and calendar synchronization.
+The proposed architecture uses a stateless Scheduling API, PostgreSQL as the primary source of truth, Redis for optional caching, and asynchronous workers for email, reminders, and calendar synchronization.
 
-The most important design priority is **preventing double bookings**. The database—not just application code—will enforce scheduling conflicts. The second priority is ensuring that slow or unavailable external email and calendar providers do not prevent users from booking interviews.
+The most important design priorities are preventing double bookings and ensuring that external provider failures do not interrupt core booking operations. PostgreSQL enforces scheduling conflicts through database constraints rather than relying solely on application-level checks.
 
-The proposal is designed around the supplied workload:
+The design supports the supplied workload of 400,000 daily active users, 460 peak platform requests per second, 60,000 daily applications, and 8,000 weekly interviews.
 
-- 400,000 daily active users.
-- Peak platform traffic of 460 requests per second on Mondays.
-- 60,000 applications per day.
-- 8,000 interviews per week.
-
-The system will initially use a single primary relational database with high availability rather than introducing unnecessary database sharding. This keeps the architecture understandable and operationally manageable while supporting the expected scheduling workload.
+A highly available PostgreSQL primary and standby provide the initial database architecture. Sharding is unnecessary for the estimated scheduling workload and can be reconsidered if measured capacity requires it.
 
 # 2. Goals and Scope
 
 ## 2.1 Business Goals
 
-The system should:
+The system aims to:
 
-1. Reduce manual coordination between recruiters, candidates, and hiring managers.
-2. Make interview booking straightforward on desktop and mobile devices.
-3. Support participants who work in different time zones.
-4. Prevent two active interviews from using the same candidate's or hiring manager's time.
-5. Send calendar invitations and reminders reliably.
-6. Give recruiters a consolidated view of interviews for their jobs.
-7. Allow authorized users to reschedule and cancel interviews.
+- Reduce manual coordination between recruiters, candidates, and hiring managers.
+- Provide a straightforward desktop and mobile booking experience.
+- Support participants across different time zones.
+- Prevent overlapping active interviews.
+- Deliver calendar invitations and reminders reliably.
+- Provide recruiters with a centralized interview dashboard.
+- Allow authorized users to reschedule and cancel interviews.
 
 ## 2.2 Functional Requirements
 
 | ID | Requirement | Expected behavior |
 |---|---|---|
-| FR-01 | Propose interview slots | Recruiters can propose up to five available time slots. |
-| FR-02 | Select a slot | Candidates can select one proposed slot. |
-| FR-03 | Confirm interview | The client hiring manager must confirm the selected slot. |
-| FR-04 | Send invitations | The system sends calendar invitations to all three participants after confirmation. |
-| FR-05 | Send reminders | The system schedules reminders 24 hours and 1 hour before the interview. |
-| FR-06 | Reschedule | Authorized users can request a new interview time. |
-| FR-07 | Cancel | Authorized users can cancel an interview. |
-| FR-08 | Recruiter dashboard | Recruiters can view interviews associated with their jobs on one page. |
-| FR-09 | Time-zone display | Each participant sees interview times in their own time zone. |
-| FR-10 | Prevent conflicts | The system prevents overlapping active interviews for the same candidate or hiring manager. |
-| FR-11 | Track status | Users can see whether an interview is proposed, awaiting confirmation, confirmed, cancelled, or completed. |
-| FR-12 | Audit changes | The system records who created, confirmed, rescheduled, or cancelled an interview. |
+| FR-01 | Propose slots | Recruiters propose up to five available slots. |
+| FR-02 | Select slot | Candidates select one proposed slot. |
+| FR-03 | Confirm interview | Hiring managers confirm the selected slot. |
+| FR-04 | Invitations | Calendar invitations are sent after confirmation. |
+| FR-05 | Reminders | Reminders are scheduled 24 hours and 1 hour before interviews. |
+| FR-06 | Reschedule | Authorized users can request a new time. |
+| FR-07 | Cancel | Authorized users can cancel interviews. |
+| FR-08 | Dashboard | Recruiters view interviews associated with their jobs. |
+| FR-09 | Time zones | Participants see times in their local time zones. |
+| FR-10 | Conflict prevention | Overlapping active bookings are rejected. |
+| FR-11 | Status tracking | Users can view proposed, awaiting confirmation, confirmed, cancelled, and completed statuses. |
+| FR-12 | Audit history | The system records who creates, confirms, reschedules, or cancels interviews. |
 
 ## 2.3 Out of Scope
 
-The initial release will not include:
+The initial release excludes:
 
-- Video conferencing or meeting-room hosting.
-- AI-based candidate ranking or interview recommendations.
+- Video conferencing and meeting-room hosting.
+- AI-based candidate ranking or recommendations.
 - Automatic interviewer selection.
-- Payroll, employment eligibility, or hiring decisions.
+- Payroll, employment eligibility, and hiring decisions.
 - Full calendar application functionality.
 - Complex recurring interview schedules.
 - Integration with every calendar provider.
 
-The first version will focus on reliable scheduling and integration with selected email and calendar providers.
+The first release focuses on reliable scheduling and integration with selected email and calendar providers.
 
 # 3. Non-Functional Requirements
 
-Non-functional requirements describe how well the system must work.
+The system must meet the following performance, availability, reliability, and security targets.
 
-| Category | Target | Reason |
-|---|---|---|
-| Booking API latency | p95 ≤ 300 ms; p99 ≤ 700 ms | Booking should feel responsive. |
-| Recruiter dashboard latency | p95 ≤ 500 ms for a page of 50 interviews | Recruiters need quick access to schedules. |
-| Booking availability | 99.9% monthly SLO | Scheduling should remain available during normal operating conditions. |
-| Scheduling correctness | Zero overlapping active bookings for the same candidate or hiring manager | Prevents conflicting interviews. |
-| Reminder timeliness | 99% of reminders submitted to the delivery queue within 5 minutes of their due time while the provider is healthy | Keeps reminders close to their intended time. |
-| Data durability | Committed bookings must survive an application-server failure | Prevents lost interviews. |
-| Recovery point objective | RPO ≤ 5 minutes | Limits possible data loss during disaster recovery. |
-| Recovery time objective | RTO ≤ 60 minutes | Restores the service within a reasonable period. |
-| Security | TLS in transit, encryption at rest, role-based access control | Protects participant and interview information. |
-| Scalability | Support the supplied peak platform workload without relying on synchronous external provider calls | Keeps booking responsive as traffic grows. |
+| Category | Target |
+|---|---|
+| Booking API latency | p95 ≤ 300 ms; p99 ≤ 700 ms |
+| Recruiter dashboard latency | p95 ≤ 500 ms for 50 interviews |
+| Booking availability | 99.9% monthly SLO |
+| Scheduling correctness | Zero overlapping active bookings for the same candidate or hiring manager |
+| Reminder timeliness | 99% submitted to the delivery queue within 5 minutes of the due time while the provider is healthy |
+| Data durability | Committed bookings survive application-server failures |
+| Recovery Point Objective | RPO ≤ 5 minutes |
+| Recovery Time Objective | RTO ≤ 60 minutes |
+| Security | HTTPS, encryption at rest, and role-based access control |
+| Scalability | Support the supplied peak workload without synchronous external-provider dependencies |
 
-**Important clarification:** The 99.9% availability target applies to the core booking API. Email and calendar providers are external dependencies. Their temporary failure must not make the booking API unavailable.
+The 99.9% availability objective applies to the core booking API. Email and calendar provider outages must not make booking unavailable when the database transaction succeeds.
 
 ## 3.1 Consistency Requirements
 
-Interview scheduling requires strong consistency for booking decisions.
+Interview booking requires strong consistency. Two candidates must never receive confirmed reservations for overlapping periods involving the same candidate or hiring manager.
 
-For example, if two candidates attempt to book the same hiring manager's available time, the system must not confirm both bookings.
+PostgreSQL enforces these rules using exclusion constraints within transactions. Application-level availability checks alone are insufficient because concurrent requests may pass the same check.
 
-PostgreSQL will enforce this rule through database constraints inside a transaction. Application-level availability checks alone are not sufficient because two requests can pass the same check at nearly the same time.
-
-The recruiter dashboard may use a short-lived cache for display purposes, but the booking operation must always validate against the primary database.
+Dashboard reads may use short-lived Redis caching, but all booking and conflict decisions must use the primary database.
 
 ## 3.2 Security and Data Protection
 
-The system will apply the following controls:
+The system applies the following controls:
 
-All application communication uses HTTPS.
-
-Database storage and backups use encryption at rest.
-
-Role-based access control limits actions to authorized recruiters, candidates, and hiring managers.
-
-Candidate and participant information is visible only to authorized users.
-
-Calendar and email credentials are stored in a secrets manager.
-
-Sensitive information and access tokens are excluded from application logs.
-
-Important scheduling actions are recorded in an audit table.
-
-Data retention and deletion follow the organization's approved policies.
+- HTTPS for application communication.
+- Encryption at rest for database storage and backups.
+- Role-based access control for candidates, recruiters, and hiring managers.
+- Authorization checks before accessing interview information or performing scheduling actions.
+- Secrets management for email and calendar credentials.
+- Exclusion of passwords, tokens, and unnecessary personal information from logs.
+- Audit records for important scheduling operations.
+- Data retention and deletion according to organizational policies.
 
 # 4. Workload Estimates
 
-Workload estimates help determine whether the proposed architecture can handle normal and peak traffic. The calculations below use the workload supplied in the project scenario.
+The estimates use the workload provided in the project scenario to determine the scheduling service's initial capacity requirements.
 
 ## 4.1 Given Workload
 
 | Metric | Value |
 |---|---:|
 | Daily active users | 400,000 |
-| Monday peak platform traffic | 460 requests/second |
+| Peak platform traffic | 460 requests/second |
 | Applications per day | 60,000 |
 | Interviews per week | 8,000 |
 | Participants per interview | 3 |
 | Reminders per participant | 2 |
-| Reminder times | 24 hours and 1 hour before the interview |
 
-The interview scheduling service handles only a portion of the platform's total requests. Therefore, the 460 requests per second should not be treated as 460 booking requests per second.
+The 460 requests per second represents total platform traffic, not scheduling API traffic.
 
 ## 4.2 Booking Request Rate
 
-There are 8,000 interviews per week.
+The system handles approximately 8,000 interviews per week.
 
-There are 604,800 seconds in one week.
+Weekly duration = 604,800 seconds.
 
-**Average booking rate:**
+Average booking rate:
 
-8,000 / 604,800 = 0.0132 bookings per second.
+8,000 / 604,800 = 0.0132 bookings/second.
 
-This is approximately one booking every 76 seconds.
+Assuming a five-times peak factor:
 
-For planning purposes, assume the busiest period is five times the weekly average.
+0.0132 × 5 = 0.066 bookings/second.
 
-**Estimated peak booking rate:**
-
-0.0132 × 5 = 0.066 bookings per second.
-
-This is still less than one booking per second.
-
-The five-times peak factor is a planning assumption, not a measured traffic pattern. Actual production traffic should be monitored and the estimate updated.
+This estimate is below one booking per second. The five-times factor is a planning assumption and should be validated against production traffic.
 
 ## 4.3 Reminder Email Rate
 
-Each confirmed interview has three participants:
+Each interview has three participants, each receiving reminders 24 hours and 1 hour before the interview.
 
-1. Candidate.
-2. Recruiter.
-3. Client hiring manager.
+Reminders per interview:
 
-Each participant receives two reminders:
+3 × 2 = 6 emails.
 
-- One reminder 24 hours before the interview.
-- One reminder 1 hour before the interview.
+Weekly reminder volume:
 
-Therefore:
+8,000 × 6 = 48,000 emails.
 
-3 participants × 2 reminders = 6 reminder emails per interview.
+Average delivery rate:
 
-**Weekly reminder volume:**
+48,000 / 604,800 = 0.0794 emails/second.
 
-8,000 interviews × 6 emails = 48,000 reminder emails per week.
+Estimated peak rate using the five-times factor:
 
-**Average reminder email rate:**
+0.0794 × 5 = 0.397 emails/second.
 
-48,000 / 604,800 = 0.0794 emails per second.
+A small worker pool can initially handle this estimated workload. Workers can scale horizontally when queue depth or message age increases.
 
-**Estimated peak reminder email rate:**
+These figures exclude initial invitations, rescheduling notifications, cancellations, and other transactional messages.
 
-0.0794 × 5 = 0.397 emails per second.
+## 4.4 Annual Data Storage
 
-The reminder service can comfortably handle this estimated workload with a small worker pool. Workers can be scaled horizontally if queue depth increases.
+Assume approximately 20 KB of logical scheduling data per interview, including interview records, participant references, reminders, delivery status, and audit metadata.
 
-These estimates count reminder messages only. Initial calendar invitations, rescheduling notifications, cancellations, and other transactional emails create additional traffic.
+Annual interview volume:
 
-## 4.4 Yearly Data Storage Estimate
+8,000 × 52 = 416,000 interviews.
 
-Assume the system creates approximately 20 KB of logical scheduling data per interview. This includes:
+Annual logical storage:
 
-- Interview record.
-- Participant references.
-- Reminder records.
-- Delivery status information.
-- Audit metadata.
+416,000 × 20 KB = 8.32 GB.
 
-**Annual interview volume:**
+Allowing twice that amount for indexes, metadata, and database overhead:
 
-8,000 × 52 = 416,000 interviews per year.
+8.32 × 2 = 16.64 GB.
 
-**Logical storage:**
-
-416,000 × 20 KB = 8,320,000 KB.
-
-Approximately 8.32 GB of logical data per year using decimal units.
-
-Allowing approximately twice that amount for indexes, metadata, and database overhead:
-
-8.32 GB × 2 = 16.64 GB.
-
-The estimated annual database storage growth is therefore approximately **17 GB per year**.
-
-This estimate excludes email bodies, calendar-provider storage, attachments, database backups, and unrelated Harbor Point Jobs data. Actual storage should be measured after launch.
+The estimated annual database growth is approximately **17 GB**. This excludes backups, attachments, provider storage, and unrelated platform data. Actual usage should be monitored after launch.
 
 ## 4.5 Capacity and Scaling Decision
 
-The calculated booking and reminder rates are relatively low compared with the overall platform traffic.
+The estimated scheduling workload does not justify database sharding initially.
 
-The initial design will therefore use:
+The system will start with:
 
-- A stateless scheduling API that can run on multiple application instances.
-- One highly available PostgreSQL primary database with a standby replica.
-- A durable queue for asynchronous work.
-- A small pool of background workers.
-- Horizontal scaling of workers when queue age or queue depth increases.
+- Multiple stateless Scheduling API instances.
+- A highly available PostgreSQL primary and standby.
+- A durable message queue.
+- A small pool of asynchronous workers.
+- Horizontal worker scaling based on queue depth and oldest-message age.
 
-Database sharding is not justified for the initial workload. It would introduce additional operational complexity, including cross-shard queries and more difficult consistency management.
-
-The system should first scale through appropriate indexes, query optimization, connection pooling, and additional stateless application instances. Sharding can be reconsidered if measured database capacity becomes a bottleneck.
+Initial database scaling will rely on indexing, query optimization, and connection pooling. Sharding can be reconsidered if measured database capacity becomes a bottleneck.
 
 # 5. High-Level Architecture
 
