@@ -103,4 +103,20 @@ The recruiter dashboard may use a short-lived cache for display purposes, but th
 
 ## 3.2 Security and Data Protection
 
-The
+The system will apply the following controls:
+
+All application communication uses HTTPS.
+
+Database storage and backups use encryption at rest.
+
+Role-based access control limits actions to authorized recruiters, candidates, and hiring managers.
+
+Candidate and participant information is visible only to authorized users.
+
+Calendar and email credentials are stored in a secrets manager.
+
+Sensitive information and access tokens are excluded from application logs.
+
+Important scheduling actions are recorded in an audit table.
+
+Data retention and deletion follow the organization's approved policies.
