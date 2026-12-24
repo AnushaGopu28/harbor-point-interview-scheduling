@@ -612,42 +612,51 @@ A partial index on pending reminders reduces the amount of data the worker must 
 
 Additional indexes will support foreign keys and common lookup operations. Index usage and query plans will be reviewed with PostgreSQL `EXPLAIN ANALYZE`.
 
-## 6.4 Preventing Double Booking
+### 6.4 Preventing Double Booking
 
-Preventing overlapping interviews is a critical correctness requirement.
+Preventing overlapping interviews is a critical correctness requirement. Two booking requests may arrive at nearly the same time, so checking availability only in application code is not sufficient. Both requests could see the same slot as available and attempt to reserve it.
 
-An application-level availability check is not enough.
+PostgreSQL will enforce this rule using an exclusion constraint. The database will reject a booking if it overlaps another active interview for the same candidate or hiring manager.
 
-For example:
+First, enable the `btree_gist` extension and create a generated time-range column:
 
-1. Candidate A checks whether a hiring manager is free.
-2. Candidate B checks the same time.
-3. Both requests see that the time is available.
-4. Both attempt to book it.
+```sql
+CREATE EXTENSION IF NOT EXISTS btree_gist;
 
-This is a race condition. Without database protection, both bookings could succeed.
+ALTER TABLE interviews
+ADD COLUMN interview_period tstzrange
+GENERATED ALWAYS AS (
+    tstzrange(starts_at_utc, ends_at_utc, '[)')
+) STORED;
+```
 
-The proposed solution uses a PostgreSQL exclusion constraint with a time range.
+The `interview_period` column is automatically calculated from the interview start and end times. The `[)` range includes the start time but excludes the end time, allowing two interviews to happen back-to-back without being considered overlapping.
 
-PostgreSQL's `btree_gist` extension allows equality checks on participant identifiers to be combined with time-range overlap checks.
+Next, add exclusion constraints:
 
-Conceptually, the constraint is:
+```sql
+ALTER TABLE interviews
+ADD CONSTRAINT no_candidate_overlap
+EXCLUDE USING gist (
+    candidate_id WITH =,
+    interview_period WITH &&
+)
+WHERE (status IN ('pending_confirmation', 'confirmed'));
 
-`EXCLUDE USING gist (candidate_id WITH =, interview_period WITH &&)`
+ALTER TABLE interviews
+ADD CONSTRAINT no_manager_overlap
+EXCLUDE USING gist (
+    hiring_manager_id WITH =,
+    interview_period WITH &&
+)
+WHERE (status IN ('pending_confirmation', 'confirmed'));
+```
 
-A similar constraint is required for `hiring_manager_id`.
+The first constraint prevents a candidate from having overlapping active interviews. The second prevents a hiring manager from being scheduled for overlapping active interviews.
 
-The interview period is represented using a half-open time range:
+If two requests attempt to reserve conflicting times simultaneously, PostgreSQL enforces the constraints and rejects one of them. The scheduling API catches the database conflict and returns HTTP `409 Conflict`, asking the user to select another time.
 
-`[starts_at_utc, ends_at_utc)`
-
-This means an interview ending at 10:30 does not conflict with another interview beginning at 10:30.
-
-The exclusion constraints apply to active reservations, including pending confirmation and confirmed interviews. Cancelled and completed interviews are excluded from the active conflict rule.
-
-The application attempts to create or update the reservation inside a database transaction. If another active interview overlaps, PostgreSQL rejects the transaction and the API returns a clear conflict response.
-
-A pending reservation must also prevent another booking while waiting for hiring manager confirmation. Otherwise, two candidates could reserve the same manager's time during the confirmation period.
+This makes the database, rather than an application-level availability check, the final authority for preventing double booking. The team must also verify that the managed PostgreSQL service supports the `btree_gist` extension before deployment.
 
 ## 6.5 Booking Transaction
 
