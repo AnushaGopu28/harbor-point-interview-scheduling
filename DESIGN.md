@@ -844,6 +844,106 @@ The recruiter dashboard displays the interview as confirmed while separately sho
 
 When the provider recovers, workers retry outstanding tasks and reconcile the external event state with the current interview record.
 
+# 8. Failure Handling and Recovery
+
+A reliable scheduling system must continue protecting confirmed bookings even when individual services fail.
+
+The design uses database transactions, durable queues, retries, idempotency, timeouts, and monitoring to recover from failures.
+
+## 8.1 Failure Scenarios
+
+| Failure scenario | System behavior | Recovery approach |
+|---|---|---|
+| Email provider outage | Bookings continue to work. Emails remain pending. | Retry delivery with exponential backoff and jitter. |
+| Calendar provider outage | Interview remains confirmed in PostgreSQL. Calendar status shows pending or failed. | Retry synchronization and reconcile external events after recovery. |
+| Background worker crashes | Unfinished tasks remain recoverable through queue or database state. | Expired processing leases are reclaimed and tasks are retried. |
+| Worker crashes after email submission | Delivery outcome may be uncertain. | Use provider idempotency or message lookup where supported; otherwise accept possible rare duplicates. |
+| PostgreSQL primary failure | New booking operations may temporarily become unavailable during failover. | Promote the standby database, verify recovery, and restore application traffic. |
+| Duplicate booking request | The same operation must not create multiple interviews. | Use idempotency keys and return the original result for a matching retry. |
+| Two users book overlapping times | Only one valid active reservation can succeed. | PostgreSQL exclusion constraints reject the conflicting transaction. |
+| Reschedule conflicts with another interview | The requested change is rejected. Existing booking remains unchanged. | Return a conflict response and ask the user to select another time. |
+| Old reminder arrives after rescheduling | The obsolete reminder must not be sent. | Check interview version and current status before sending. |
+| Redis becomes unavailable | Dashboard reads fall back to PostgreSQL. | Restore Redis and repopulate the cache gradually. |
+| Message queue backlog increases | Background notifications become delayed, but booking remains available. | Scale workers, investigate provider latency, and monitor oldest-message age. |
+
+## 8.2 Timeout and Retry Strategy
+
+External email and calendar requests must have explicit timeouts.
+
+A slow provider should not hold a worker indefinitely.
+
+Temporary failures use exponential backoff with random jitter.
+
+For example, retry delays might begin at 1 second, then 2 seconds, 4 seconds, and 8 seconds, with a maximum delay and retry limit.
+
+Random jitter prevents many workers from retrying at exactly the same moment after a provider outage.
+
+Permanent failures, such as invalid recipient addresses, should not be retried indefinitely.
+
+After the configured retry limit, the message is moved to a dead-letter queue for investigation.
+
+## 8.3 Circuit Breakers
+
+A circuit breaker protects the system when an external provider repeatedly fails.
+
+It has three states:
+
+- **Closed:** Requests are allowed because the provider is responding normally.
+- **Open:** Requests are temporarily stopped because failures have exceeded the configured threshold.
+- **Half-open:** A small number of test requests are allowed to determine whether the provider has recovered.
+
+For example, if the calendar provider repeatedly times out, the calendar circuit breaker opens. Booking continues normally, while calendar tasks remain pending for later processing.
+
+## 8.4 Database Failure Recovery
+
+PostgreSQL is deployed with a primary database and a standby replica in a separate availability zone.
+
+If the primary database becomes unavailable:
+
+1. Database health monitoring detects the failure.
+2. The database failover process promotes the standby when safe.
+3. The application reconnects using the database service endpoint.
+4. Health checks verify that booking transactions work.
+5. Traffic is restored gradually.
+6. The incident is monitored for replication and data consistency problems.
+
+The proposed recovery targets are:
+
+- Recovery Point Objective (RPO): no more than 5 minutes of potential data loss.
+- Recovery Time Objective (RTO): service recovery within 60 minutes.
+
+These are design targets and must be validated through failover testing. Actual recovery depends on the managed database configuration and failure type.
+
+## 8.5 Queue Backlog Recovery
+
+A queue backlog can occur when incoming events arrive faster than workers can process them.
+
+The system monitors:
+
+- Queue depth.
+- Age of the oldest message.
+- Message processing rate.
+- Retry rate.
+- Dead-letter queue size.
+
+If the backlog grows, additional workers can be started.
+
+Worker scaling must respect external provider rate limits so that recovery traffic does not overwhelm an already struggling provider.
+
+## 8.6 Graceful Degradation
+
+The system separates core scheduling from optional and external capabilities.
+
+If Redis fails, recruiter dashboard requests can use PostgreSQL.
+
+If email delivery fails, the interview booking remains available and email tasks are retried.
+
+If calendar synchronization fails, the booking remains confirmed in the scheduling database, and the interface shows the synchronization status.
+
+If the queue is delayed, users may experience delayed notifications, but confirmed interview records remain available.
+
+The system must never display a booking as confirmed unless the database transaction successfully commits.
+
 
 
 
