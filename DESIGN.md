@@ -248,7 +248,7 @@ The architecture separates user-facing booking operations from slower external o
 
 This separation improves reliability because a temporary failure in an external provider does not prevent users from creating or managing interview bookings.
 
-The architecture diagram source is available at `diagrams/architecture.mmd`.
+The editable diagram source is available at `diagrams/architecture.mmd`, and the exported architecture image is available at `diagrams/architecture.svg`.
 
 ## 5.2 Client Applications
 
