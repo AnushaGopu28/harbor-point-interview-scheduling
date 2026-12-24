@@ -1,0 +1,51 @@
+flowchart TB
+    subgraph Clients["Users"]
+        C["Candidate - Mobile / Web"]
+        R["Recruiter - Web"]
+        H["Hiring Manager - Web"]
+    end
+
+    CDN["CDN - Static Web Content"]
+    LB["HTTPS Load Balancer / API Gateway"]
+    API["Stateless Scheduling API"]
+
+    DB[("PostgreSQL - Source of Truth")]
+    REDIS[("Redis - Optional Dashboard Cache")]
+    OUTBOX["Transactional Outbox"]
+    RELAY["Outbox Relay"]
+    QUEUE[["Durable Message Queue"]]
+
+    REM["Reminder Scheduler"]
+    EMAIL["Email Workers"]
+    CAL["Calendar Workers"]
+
+    EP["Email Provider"]
+    CP["Calendar Providers"]
+
+    C --> CDN
+    R --> CDN
+    H --> CDN
+
+    C --> LB
+    R --> LB
+    H --> LB
+
+    LB --> API
+    API <--> DB
+    API <--> REDIS
+
+    API --> OUTBOX
+    OUTBOX --> RELAY
+    RELAY --> QUEUE
+
+    QUEUE --> REM
+    QUEUE --> EMAIL
+    QUEUE --> CAL
+
+    REM --> QUEUE
+    EMAIL --> EP
+    CAL --> CP
+
+    EMAIL --> DB
+    CAL --> DB
+    REM --> DB
