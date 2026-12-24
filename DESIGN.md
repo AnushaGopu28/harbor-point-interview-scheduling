@@ -944,6 +944,126 @@ If the queue is delayed, users may experience delayed notifications, but confirm
 
 The system must never display a booking as confirmed unless the database transaction successfully commits.
 
+# 9. Observability and Monitoring
+
+Observability helps the engineering team understand system health, detect problems, and investigate failures.
+
+The scheduling service will use metrics, structured logs, distributed traces, dashboards, and automated alerts.
+
+## 9.1 Service-Level Indicators
+
+A Service-Level Indicator (SLI) is a measurement of how well a service performs.
+
+The following SLIs will be monitored:
+
+| SLI | Measurement | Purpose |
+|---|---|---|
+| Booking success rate | Successful booking requests divided by valid booking attempts | Measures booking reliability. |
+| Booking API latency | p50, p95, and p99 response times | Identifies slow booking requests. |
+| Dashboard latency | p95 recruiter dashboard response time | Measures recruiter experience. |
+| Reminder timeliness | Percentage of reminders submitted within 5 minutes of their due time | Detects delayed reminders. |
+| Calendar synchronization delay | Time between a booking change and successful provider synchronization | Detects calendar integration problems. |
+| Queue age | Age of the oldest unprocessed message | Identifies background processing delays. |
+| Retry and dead-letter rate | Number of retried and permanently failed messages | Detects dependency or worker failures. |
+| Booking conflicts | Number of rejected overlapping booking attempts | Helps monitor scheduling contention and correctness. |
+
+## 9.2 Service-Level Objectives
+
+The proposed Service-Level Objectives (SLOs) are:
+
+- Booking API availability: 99.9% per calendar month.
+- Booking API latency: p95 at or below 300 milliseconds.
+- Recruiter dashboard latency: p95 at or below 500 milliseconds for 50 interviews.
+- Reminder timeliness: 99% of reminders submitted to the delivery queue within 5 minutes of their due time while the provider is healthy.
+- Scheduling correctness: zero overlapping active interviews for the same candidate or hiring manager.
+
+Availability is measured separately from external email and calendar provider availability. Provider failures should not count as booking API failures when the booking transaction itself succeeds.
+
+## 9.3 Paging Alerts
+
+The system will use automated alerts for important production problems.
+
+| Alert | Condition | Severity | Response |
+|---|---|---|---|
+| Booking API error rate | More than 1% of valid booking requests fail for 5 consecutive minutes, or a sustained high error-budget burn rate | Critical | Investigate API health, database errors, and recent deployments. |
+| Reminder processing delay | Oldest due reminder is more than 10 minutes overdue | High | Check worker health, queue backlog, and email provider status. |
+| Calendar synchronization delay | Oldest pending calendar task is more than 15 minutes old, or provider failures exceed 20% for 10 minutes | High | Check provider health, worker retries, and circuit-breaker state. |
+
+The booking availability SLO is 99.9%, which permits approximately 43.8 minutes of unavailability in a 30.4-day month.
+
+The team will also monitor error-budget burn rate. A burn rate of 14.4 times the normal budget consumption rate, sustained over the configured alert window, indicates a serious reliability problem and should trigger urgent investigation.
+
+## 9.4 Heartbeat Monitoring
+
+A heartbeat is a periodic synthetic test that checks whether important parts of the system are working.
+
+The system will run a synthetic scheduling workflow every 5 minutes in a dedicated test environment or test tenant.
+
+The heartbeat will:
+
+1. Create a test interview request.
+2. Select a test slot.
+3. Verify that the booking is stored in PostgreSQL.
+4. Verify that an outbox event is created.
+5. Verify that background workers process the event.
+6. Verify that the email and calendar sandbox integrations respond.
+7. Verify that the test interview can be cancelled.
+
+If two consecutive heartbeat checks fail, the monitoring system raises an alert.
+
+Synthetic tests must use test data and sandbox providers so that real candidates and recruiters never receive test invitations.
+
+## 9.5 Logging and Distributed Tracing
+
+The application will use structured logs with fields such as:
+
+- Request ID.
+- Interview ID.
+- Event ID.
+- Worker ID.
+- Operation name.
+- Processing status.
+- Error category.
+- Provider response category.
+
+A correlation ID will follow an operation from the API through the outbox relay, message queue, and background worker.
+
+Distributed tracing will help engineers identify slow database queries, queue delays, and external provider latency.
+
+Logs must not contain passwords, authentication tokens, private calendar contents, or unnecessary candidate personal information.
+
+## 9.6 Dashboards
+
+The engineering dashboard will display:
+
+- Booking request volume.
+- Booking success and failure rates.
+- API p95 and p99 latency.
+- PostgreSQL connection usage and query latency.
+- Queue depth and oldest-message age.
+- Worker throughput.
+- Reminder delivery timeliness.
+- Calendar synchronization status.
+- Retry and dead-letter queue counts.
+- Redis availability and cache hit rate.
+
+The dashboard should help engineers identify whether a problem originates in the application, database, queue, worker, or external provider.
+
+## 9.7 Incident Response
+
+When a critical alert fires, the on-call engineer will:
+
+1. Acknowledge the alert and identify the affected service.
+2. Check dashboards, logs, and traces.
+3. Determine whether booking correctness or only background delivery is affected.
+4. Stop unsafe retries or disable a failing integration if necessary.
+5. Restore service using rollback, failover, or controlled worker recovery.
+6. Verify that bookings, reminders, and calendar records are consistent.
+7. Communicate impact and recovery status to stakeholders.
+8. Complete a blameless post-incident review and record preventive actions.
+
+The primary objective is to protect interview booking correctness while restoring normal service.
+
 
 
 
