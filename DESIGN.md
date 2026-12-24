@@ -50,7 +50,7 @@ The initial release excludes video-conferencing hosting, AI candidate ranking, a
 | Booking API latency | p95 ≤ 300 ms; p99 ≤ 700 ms |
 | Recruiter dashboard latency | p95 ≤ 500 ms for 50 interviews |
 | Booking availability | 99.9% monthly SLO |
-| Scheduling correctness | Zero overlapping active bookings for the same candidate or hiring manager |
+| Scheduling correctness | Zero overlapping active bookings for the same candidate, hiring manager, or recruiter |
 | Reminder timeliness | 99% submitted to the delivery queue within 5 minutes of due time while the provider is healthy |
 | Data durability | Committed bookings survive application-server failures |
 | Recovery Point Objective | RPO ≤ 5 minutes |
