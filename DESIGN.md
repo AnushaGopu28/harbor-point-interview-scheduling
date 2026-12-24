@@ -478,411 +478,300 @@ External email and calendar calls never occur inside the booking transaction. Th
 
 ## 7.1 Handling Multiple Time Zones
 
-Harbor Point Staffing has recruiters, candidates, and hiring managers in different time zones.
+Interview start and end times are stored in PostgreSQL as UTC timestamps using `TIMESTAMPTZ`. Each participant's preferred time zone is stored as an IANA identifier, such as `America/New_York`, `America/Los_Angeles`, or `Europe/London`.
 
-The system must store interview times consistently while displaying them in each participant's local time.
-
-The database will store interview start and end times as UTC timestamps using PostgreSQL `TIMESTAMPTZ`.
-
-Each participant's preferred time zone will be stored using an IANA time-zone identifier.
-
-Examples:
-
-- `America/New_York`
-- `America/Chicago`
-- `America/Los_Angeles`
-- `Europe/London`
-
-When a candidate selects an interview time, the frontend displays the proposed time in the candidate's local time zone. The backend converts the selected instant to UTC before storing it.
-
-The recruiter and hiring manager see the same interview instant converted to their respective local time zones.
-
-This prevents misunderstandings when participants are located in different regions.
+The frontend displays interview times in each participant's local time zone. The backend converts selected times into UTC before storing them. UTC remains the authoritative interview time.
 
 ## 7.2 Daylight Saving Time
 
-Daylight Saving Time creates two special situations:
+The application uses a time-zone-aware library and IANA time-zone database rather than manually applying fixed UTC offsets.
 
-- Some local clock times do not exist when clocks move forward.
-- Some local clock times occur twice when clocks move backward.
+Some local times do not exist during the spring-forward transition, while others occur twice during the fall-back transition.
 
-The application must use a time-zone-aware library and IANA time-zone database rather than manually adding or subtracting fixed UTC offsets.
+For ambiguous times, the application presents both valid choices with their UTC offsets and asks the user to select one. Nonexistent times are rejected, and the user must choose another valid time.
 
-When a user enters an ambiguous or nonexistent local time, the application must ask for clarification or apply a clearly documented selection rule.
-
-The stored UTC instant remains the authoritative interview time.
-
-For an ambiguous local time during the daylight saving time fall-back transition, the application presents both valid time choices with their UTC offsets and asks the user to select one. For a nonexistent local time during the spring-forward transition, the application rejects the time and asks the user to choose another valid time. Once selected, the resolved UTC instant is stored as the authoritative interview time.
+The resolved UTC instant is stored as the authoritative interview time.
 
 ## 7.3 Reminder Scheduling
 
-Each confirmed interview creates six logical reminder records:
+Each confirmed interview creates six logical reminders:
 
-- Candidate: 24-hour reminder.
-- Candidate: 1-hour reminder.
-- Recruiter: 24-hour reminder.
-- Recruiter: 1-hour reminder.
-- Hiring manager: 24-hour reminder.
-- Hiring manager: 1-hour reminder.
+- Candidate: 24 hours and 1 hour before.
+- Recruiter: 24 hours and 1 hour before.
+- Hiring manager: 24 hours and 1 hour before.
 
-The reminder due times are calculated from the interview's UTC start time.
+Reminder due times are calculated from the interview's UTC start time. In this design, 24 hours means exactly 24 elapsed hours, not the same local clock time on the previous calendar day.
 
-For this design, "24 hours before" means exactly 24 elapsed hours before the scheduled UTC instant. It does not mean the same local clock time on the previous calendar day.
-
-For example, if an interview begins at 15:00 UTC, the 24-hour reminder is due at 15:00 UTC on the previous day, and the 1-hour reminder is due at 14:00 UTC on the interview day.
-
-The reminder is then displayed and delivered using the recipient's preferred time-zone settings.
+The reminder service submits due notifications to the delivery queue. Delivery is handled asynchronously by email workers.
 
 ## 7.4 Preventing Duplicate Reminders
 
-Distributed systems can retry tasks when workers fail. A worker may also crash after sending an email but before recording that the provider accepted it.
+Workers may retry tasks after failures, including when a worker crashes after a provider accepts an email but before success is recorded.
 
-This creates a risk of duplicate reminders.
+Each reminder has a stable logical identity based on the interview ID, participant ID, reminder type, and interview version.
 
-The system uses idempotency to reduce this risk.
+A unique database constraint prevents duplicate logical reminder records:
 
-Each reminder has a stable logical identity based on:
+`UNIQUE (interview_id, participant_id, reminder_type, interview_version)`
 
-- Interview ID.
-- Participant ID.
-- Reminder type.
-- Interview version.
+Email workers use stable idempotency keys and record provider message identifiers and delivery status.
 
-A unique database constraint prevents the creation of duplicate logical reminder records.
-
-The email worker uses a stable idempotency key when calling a provider that supports idempotent message submission.
-
-If the same operation is retried with the same key, a provider with suitable idempotency support can avoid creating another delivery.
-
-The worker records the provider's message identifier and delivery status.
-
-**Exactly-once delivery limitation:** It is not possible to guarantee exactly-once email delivery across every external provider. If a provider accepts an email and the worker crashes before recording success, the system may not know whether the email was delivered.
-
-Where provider idempotency or delivery lookup is unavailable, the system provides at-least-once processing and accepts that a rare duplicate email may occur. This limitation is monitored and documented rather than promising impossible guarantees.
-
-The database enforces this using `UNIQUE (interview_id, participant_id, reminder_type, interview_version)`, ensuring that each participant receives only one logical reminder of each type for a particular interview version.
+Exactly-once email delivery cannot be guaranteed across every external provider. Where provider idempotency or delivery lookup is unavailable, the system provides at-least-once processing and accepts that a rare duplicate email may occur.
 
 ## 7.5 Worker Processing and Recovery
 
-Workers process due reminders using short database transactions.
+Workers claim due reminders using PostgreSQL row locking, such as `FOR UPDATE SKIP LOCKED`.
 
-A worker claims eligible reminder records using PostgreSQL row locking, such as `FOR UPDATE SKIP LOCKED`.
-
-The worker should not hold a database transaction open while waiting for an external email provider.
-
-A typical flow is:
+The processing flow is:
 
 1. Find due pending reminders.
 2. Claim a reminder and mark it as processing.
-3. Commit the claim.
-4. Submit the email using the stable idempotency key.
+3. Commit the claim before contacting the provider.
+4. Submit the email using its stable idempotency key.
 5. Record the provider response and message identifier.
 6. Mark the reminder as sent or schedule a retry.
 
-If a worker crashes, a recovery process identifies processing records whose claim or lease has expired.
+Each claim has a `lease_expires_at` timestamp. A recovery process identifies processing records with expired leases and returns eligible records to pending status.
 
-Those records can be safely retried according to the provider's idempotency capabilities.
-
-Temporary failures use exponential backoff with random jitter. Repeated failures move to a dead-letter queue for investigation.
-
-Each claimed reminder has a `lease_expires_at` timestamp. Workers set this timestamp when claiming a reminder and renew it when necessary. A recovery process periodically finds reminders still marked as processing whose lease has expired and returns eligible records to pending status for retry. This prevents reminders from remaining stuck indefinitely after a worker crash.
+This prevents reminders from remaining stuck after worker crashes. Temporary failures use exponential backoff with random jitter; repeated failures move to a dead-letter queue for investigation.
 
 ## 7.6 Rescheduling an Interview
 
-Rescheduling must update the interview and its reminders consistently.
+Rescheduling updates the interview, reminders, and related events consistently.
 
-The process is:
+Within a PostgreSQL transaction, the API:
 
-1. Authenticate the user and validate rescheduling permission.
-2. Check the requested new time for conflicts.
-3. Reserve the new time before releasing the old time.
-4. Update the interview start and end timestamps.
-5. Increase the interview version number.
-6. Cancel reminders associated with the previous version.
-7. Create new reminder records for the updated interview time.
-8. Insert outbox events for email and calendar updates.
-9. Commit the transaction.
+1. Validates the user's authorization.
+2. Checks the requested new time for conflicts.
+3. Reserves the new time before releasing the old time.
+4. Updates the interview timestamps and increments its version.
+5. Cancels reminders from the previous version.
+6. Creates new reminders for the updated time.
+7. Inserts audit and outbox events.
+8. Commits the transaction.
 
-If the new time conflicts with another active interview, PostgreSQL rejects the update and the existing booking remains unchanged.
+If the new time conflicts, PostgreSQL rejects the update and the existing booking remains unchanged.
 
-Background workers compare the event's interview version with the current database version. Old reminder and calendar tasks are ignored or marked obsolete.
+Background workers compare each task's interview version with the current database version. Outdated reminder and calendar tasks are ignored or marked obsolete.
 
 ## 7.7 Cancellation
 
-When an authorized user cancels an interview:
+When an authorized user cancels an interview, the API updates its status, cancels pending reminders, records an audit event, and inserts an outbox event in the same transaction.
 
-1. The API validates the user's permissions.
-2. PostgreSQL updates the interview status to cancelled.
-3. Pending reminders are marked as cancelled.
-4. An audit event records who cancelled the interview.
-5. An outbox event is inserted in the same transaction.
-6. Background workers notify participants and request cancellation of the external calendar event.
+Background workers notify participants and request cancellation of the external calendar event.
 
-A cancelled interview is no longer considered an active reservation for future scheduling conflict checks.
+Cancelled interviews are excluded from active scheduling conflict checks.
 
 ## 7.8 Calendar Synchronization
 
-Calendar synchronization is handled asynchronously by calendar workers.
+Calendar synchronization runs asynchronously through dedicated calendar workers.
 
-After an interview is confirmed, the worker creates a calendar event for the participants.
+After confirmation, a worker creates calendar events and stores external provider event identifiers in the `calendar_sync` table.
 
-The system stores the external provider event identifier in the `calendar_sync` table.
+For rescheduling, the worker updates the existing event. For cancellation, it requests deletion or cancellation through the provider API.
 
-When an interview is rescheduled, the worker updates the existing calendar event rather than creating an unrelated duplicate event.
+Each task includes the interview ID and version. Workers verify the current interview state before applying a task, preventing outdated events from overwriting newer changes.
 
-When an interview is cancelled, the worker requests cancellation or deletion of the external event according to the provider's API.
-
-Each calendar task includes the interview ID and version number.
-
-Before applying a task, the worker checks that the event is still relevant to the current interview state.
-
-This prevents an older rescheduling task from overwriting a newer interview time.
-
-Calendar operations use a stable idempotency key based on the interview ID, operation type, and interview version. Where supported, the provider's idempotency mechanism or an existing-event lookup prevents retries from creating duplicate calendar events. The worker records the external event ID after successful creation and uses it for later updates or cancellation.
+Stable idempotency keys based on interview ID, operation type, and version help prevent duplicate calendar events. Where supported, provider idempotency or existing-event lookup is used during retries.
 
 ## 7.9 Calendar Provider Outages
 
-Calendar providers are external dependencies and may become temporarily unavailable.
+Calendar integrations use request timeouts, exponential retries, random jitter, circuit breakers, dead-letter handling, and periodic reconciliation.
 
-The system uses:
+A provider outage never reverses a valid booking in PostgreSQL. The recruiter dashboard continues to show the interview as confirmed while displaying calendar synchronization as pending or failed.
 
-- Request timeouts.
-- Exponential retry delays.
-- Random jitter.
-- Circuit breakers.
-- Dead-letter handling.
-- Periodic reconciliation.
-
-A calendar provider outage must not undo a valid booking in PostgreSQL.
-
-The recruiter dashboard displays the interview as confirmed while separately showing calendar synchronization as pending or failed.
-
-When the provider recovers, workers retry outstanding tasks and reconcile the external event state with the current interview record.
+When the provider recovers, workers retry outstanding tasks and reconcile external calendar events with the current interview records.
 
 # 8. Failure Handling and Recovery
 
-A reliable scheduling system must continue protecting confirmed bookings even when individual services fail.
+The scheduling system must protect confirmed bookings and recover from failures without depending on external email or calendar providers.
 
-The design uses database transactions, durable queues, retries, idempotency, timeouts, and monitoring to recover from failures.
+It uses database transactions, durable queues, idempotency, retries, timeouts, and monitoring.
 
 ## 8.1 Failure Scenarios
 
-| Failure scenario | System behavior | Recovery approach |
-|---|---|---|
-| Email provider outage | Bookings continue to work. Emails remain pending. | Retry delivery with exponential backoff and jitter. |
-| Calendar provider outage | Interview remains confirmed in PostgreSQL. Calendar status shows pending or failed. | Retry synchronization and reconcile external events after recovery. |
-| Background worker crashes | Unfinished tasks remain recoverable through queue or database state. | Expired processing leases are reclaimed and tasks are retried. |
-| Outbox relay crashes before publishing an event | The event remains stored in PostgreSQL with no publication timestamp. | The relay restarts, finds unpublished outbox events, and retries publication. Duplicate publications are handled through consumer idempotency. |
-| Worker crashes after email submission | Delivery outcome may be uncertain. | Use provider idempotency or message lookup where supported; otherwise accept possible rare duplicates. |
-| PostgreSQL primary failure | New booking operations may temporarily become unavailable during failover. | Promote the standby database, verify recovery, and restore application traffic. |
-| Duplicate booking request | The same operation must not create multiple interviews. | Use idempotency keys and return the original result for a matching retry. |
-| Two users book overlapping times | Only one valid active reservation can succeed. | PostgreSQL exclusion constraints reject the conflicting transaction. |
-| Reschedule conflicts with another interview | The requested change is rejected. Existing booking remains unchanged. | Return a conflict response and ask the user to select another time. |
-| Old reminder arrives after rescheduling | The obsolete reminder must not be sent. | Check interview version and current status before sending. |
-| Redis becomes unavailable | Dashboard reads fall back to PostgreSQL. | Restore Redis and repopulate the cache gradually. |
-| Message queue backlog increases | Background notifications become delayed, but booking remains available. | Scale workers, investigate provider latency, and monitor oldest-message age. |
+| Failure scenario | System behavior and recovery |
+|---|---|
+| Email provider outage | Bookings continue. Pending emails are retried with exponential backoff and jitter. |
+| Calendar provider outage | Interviews remain confirmed in PostgreSQL. Calendar tasks are retried and reconciled after recovery. |
+| Background worker crash | Expired processing leases are reclaimed and unfinished tasks are retried. |
+| Outbox relay crash | Unpublished events remain in PostgreSQL. The relay retries publication after restarting; duplicate events are handled through consumer idempotency. |
+| Worker crash after email submission | Delivery may be uncertain. Provider idempotency or message lookup is used where supported; rare duplicates remain possible otherwise. |
+| PostgreSQL primary failure | Booking operations may be temporarily unavailable during failover. The standby is promoted when safe and application traffic is restored after verification. |
+| Duplicate booking request | Idempotency keys return the original result for matching retries and prevent duplicate operations. |
+| Overlapping booking attempts | PostgreSQL exclusion constraints reject conflicting transactions. |
+| Rescheduling conflict | The update is rejected, leaving the existing booking unchanged. |
+| Outdated reminder | Workers check interview version and status before sending. |
+| Redis failure | Dashboard reads fall back to PostgreSQL. |
+| Queue backlog | Workers scale based on queue depth and oldest-message age, while respecting provider rate limits. |
 
 ## 8.2 Timeout and Retry Strategy
 
-External email and calendar requests must have explicit timeouts.
+External email and calendar calls use explicit timeouts so slow providers cannot hold workers indefinitely.
 
-A slow provider should not hold a worker indefinitely.
+Temporary failures use exponential backoff with random jitter. Example retry delays are 1, 2, 4, and 8 seconds, subject to configured maximum delays and retry limits.
 
-Temporary failures use exponential backoff with random jitter.
+Jitter prevents many workers from retrying simultaneously after an outage.
 
-For example, retry delays might begin at 1 second, then 2 seconds, 4 seconds, and 8 seconds, with a maximum delay and retry limit.
-
-Random jitter prevents many workers from retrying at exactly the same moment after a provider outage.
-
-Permanent failures, such as invalid recipient addresses, should not be retried indefinitely.
-
-After the configured retry limit, the message is moved to a dead-letter queue for investigation.
+Permanent failures, such as invalid recipient addresses, are not retried indefinitely. Messages exceeding the retry limit move to a dead-letter queue for investigation and controlled replay.
 
 ## 8.3 Circuit Breakers
 
-A circuit breaker protects the system when an external provider repeatedly fails.
+Circuit breakers protect the system when an external provider repeatedly fails.
 
-It has three states:
+They have three states:
 
-- **Closed:** Requests are allowed because the provider is responding normally.
-- **Open:** Requests are temporarily stopped because failures have exceeded the configured threshold.
-- **Half-open:** A small number of test requests are allowed to determine whether the provider has recovered.
+- **Closed:** Requests are allowed while the provider responds normally.
+- **Open:** Requests are temporarily stopped after failures exceed a configured threshold.
+- **Half-open:** A limited number of test requests determine whether the provider has recovered.
 
-For example, if the calendar provider repeatedly times out, the calendar circuit breaker opens. Booking continues normally, while calendar tasks remain pending for later processing.
+For example, repeated calendar-provider timeouts open the calendar circuit breaker. Booking continues normally while calendar tasks remain pending for later processing.
 
 ## 8.4 Database Failure Recovery
 
-PostgreSQL is deployed with a primary database and a standby replica in a separate availability zone.
+PostgreSQL uses a primary database and a standby replica in a separate availability zone.
 
-If the primary database becomes unavailable:
+When the primary becomes unavailable:
 
-1. Database health monitoring detects the failure.
-2. The database failover process promotes the standby when safe.
-Before promoting the standby, the failover process must ensure that the old primary is isolated or fenced so that both databases cannot accept writes simultaneously. This prevents split-brain conditions and conflicting database histories. After failover, the recovered old primary must be resynchronized before it can rejoin as a standby.
-3. The application reconnects using the database service endpoint.
-4. Health checks verify that booking transactions work.
-5. Traffic is restored gradually.
-6. The incident is monitored for replication and data consistency problems.
+1. Health monitoring detects the failure.
+2. The failover process verifies that promoting the standby is safe.
+3. The old primary is isolated or fenced to prevent both databases from accepting writes and creating split-brain conditions.
+4. The standby is promoted.
+5. The application reconnects through the database service endpoint.
+6. Health checks verify successful booking transactions before traffic is restored.
+7. The recovered old primary is resynchronized before rejoining as a standby.
 
 The proposed recovery targets are:
 
-- Recovery Point Objective (RPO): no more than 5 minutes of potential data loss.
-- Recovery Time Objective (RTO): service recovery within 60 minutes.
+- **Recovery Point Objective (RPO):** No more than 5 minutes of potential data loss.
+- **Recovery Time Objective (RTO):** Service recovery within 60 minutes.
 
-These are design targets and must be validated through failover testing. Actual recovery depends on the managed database configuration and failure type.
+These are design targets, not guaranteed outcomes. Actual recovery depends on database configuration, replication state, and failure type. Regular failover tests must validate the targets.
 
 ## 8.5 Queue Backlog Recovery
 
-A queue backlog can occur when incoming events arrive faster than workers can process them.
+The system monitors queue depth, oldest-message age, processing rate, retry rate, and dead-letter queue size.
 
-The system monitors:
+When a backlog grows, additional workers can be started to increase processing capacity.
 
-- Queue depth.
-- Age of the oldest message.
-- Message processing rate.
-- Retry rate.
-- Dead-letter queue size.
-
-If the backlog grows, additional workers can be started.
-
-Worker scaling must respect external provider rate limits so that recovery traffic does not overwhelm an already struggling provider.
+Worker scaling must respect external provider rate limits so recovery traffic does not overwhelm an already struggling provider.
 
 ## 8.6 Graceful Degradation
 
-The system separates core scheduling from optional and external capabilities.
+Core scheduling is separated from optional and external capabilities:
 
-If Redis fails, recruiter dashboard requests can use PostgreSQL.
+- If Redis fails, dashboard reads fall back to PostgreSQL.
+- If email delivery fails, bookings remain available and notifications are retried.
+- If calendar synchronization fails, confirmed bookings remain stored while the interface displays pending or failed synchronization.
+- If the queue is delayed, notifications may arrive late, but confirmed interview records remain available.
 
-If email delivery fails, the interview booking remains available and email tasks are retried.
-
-If calendar synchronization fails, the booking remains confirmed in the scheduling database, and the interface shows the synchronization status.
-
-If the queue is delayed, users may experience delayed notifications, but confirmed interview records remain available.
-
-The system must never display a booking as confirmed unless the database transaction successfully commits.
+The system must never display an interview as confirmed unless the database transaction successfully commits.
 
 # 9. Observability and Monitoring
 
-Observability helps the engineering team understand system health, detect problems, and investigate failures.
+Observability helps engineers understand system health, detect failures, and investigate problems.
 
-The scheduling service will use metrics, structured logs, distributed traces, dashboards, and automated alerts.
+The system uses metrics, structured logs, distributed traces, dashboards, synthetic checks, and automated alerts.
 
 ## 9.1 Service-Level Indicators
 
-A Service-Level Indicator (SLI) is a measurement of how well a service performs.
-
-The following SLIs will be monitored:
+Service-Level Indicators (SLIs) measure system performance and reliability.
 
 | SLI | Measurement | Purpose |
 |---|---|---|
-| Booking success rate | Successful booking requests divided by valid booking attempts | Measures booking reliability. |
-| Booking API latency | p50, p95, and p99 response times | Identifies slow booking requests. |
-| Dashboard latency | p95 recruiter dashboard response time | Measures recruiter experience. |
-| Reminder timeliness | Percentage of reminders submitted within 5 minutes of their due time | Detects delayed reminders. |
-| Calendar synchronization delay | Time between a booking change and successful provider synchronization | Detects calendar integration problems. |
-| Queue age | Age of the oldest unprocessed message | Identifies background processing delays. |
-| Retry and dead-letter rate | Number of retried and permanently failed messages | Detects dependency or worker failures. |
-| Booking conflicts | Number of rejected overlapping booking attempts | Helps monitor scheduling contention and correctness. |
+| Booking success rate | Successful bookings divided by valid attempts | Measures booking reliability. |
+| Booking API latency | p50, p95, and p99 response times | Identifies slow requests. |
+| Dashboard latency | p95 response time | Measures recruiter experience. |
+| Reminder timeliness | Percentage submitted within 5 minutes of due time | Detects reminder delays. |
+| Calendar synchronization delay | Time from booking change to successful synchronization | Detects integration problems. |
+| Queue age | Age of oldest unprocessed message | Identifies processing delays. |
+| Retry and dead-letter rate | Retried and permanently failed messages | Detects worker and provider failures. |
+| Booking conflicts | Rejected overlapping booking attempts | Monitors scheduling correctness. |
 
 ## 9.2 Service-Level Objectives
 
-The proposed Service-Level Objectives (SLOs) are:
+The proposed SLOs are:
 
 - Booking API availability: 99.9% per calendar month.
 - Booking API latency: p95 at or below 300 milliseconds.
 - Recruiter dashboard latency: p95 at or below 500 milliseconds for 50 interviews.
-- Reminder timeliness: 99% of reminders submitted to the delivery queue within 5 minutes of their due time while the provider is healthy.
+- Reminder timeliness: 99% submitted to the delivery queue within 5 minutes of their due time while the provider is healthy.
 - Scheduling correctness: zero overlapping active interviews for the same candidate or hiring manager.
 
-Availability is measured separately from external email and calendar provider availability. Provider failures should not count as booking API failures when the booking transaction itself succeeds.
+External email and calendar provider outages are measured separately from booking API availability when the booking transaction succeeds.
 
 ## 9.3 Paging Alerts
 
-The system will use automated alerts for important production problems.
+Automated alerts identify production problems.
 
-| Alert | Condition | Severity | Response |
-|---|---|---|---|
-| Booking API error rate | More than 1% of valid booking requests fail for 5 consecutive minutes, or a sustained high error-budget burn rate | Critical | Investigate API health, database errors, and recent deployments. |
-| Reminder processing delay | Oldest due reminder is more than 10 minutes overdue | High | Check worker health, queue backlog, and email provider status. |
-| Calendar synchronization delay | Oldest pending calendar task is more than 15 minutes old, or provider failures exceed 20% for 10 minutes | High | Check provider health, worker retries, and circuit-breaker state. |
+| Alert | Condition | Severity |
+|---|---|---|
+| Booking API errors | More than 1% of valid requests fail for 5 consecutive minutes, or a sustained high error-budget burn rate | Critical |
+| Reminder delay | Oldest due reminder is more than 10 minutes overdue | High |
+| Calendar synchronization | Oldest pending task exceeds 15 minutes, or provider failures exceed 20% for 10 minutes | High |
 
-The booking availability SLO is 99.9%, which permits approximately 43.8 minutes of unavailability in a 30.4-day month.
+A 99.9% monthly availability SLO permits approximately 43.8 minutes of unavailability in a 30.4-day month.
 
-The team will also monitor error-budget burn rate. A burn rate of 14.4 times the normal budget consumption rate, sustained over the configured alert window, indicates a serious reliability problem and should trigger urgent investigation.
-
-The booking availability alert will use a multi-window burn-rate policy. For example, a 14.4x burn rate sustained over both a 5-minute and a 1-hour window triggers a critical page. This helps detect rapid reliability degradation while reducing alerts caused by brief traffic spikes. The team will also review slower burn rates to identify gradual consumption of the monthly error budget.
+The team monitors error-budget burn rate. A 14.4x burn rate sustained over both a 5-minute and 1-hour window triggers a critical alert. Slower burn rates are also reviewed to detect gradual reliability degradation.
 
 ## 9.4 Heartbeat Monitoring
 
-A heartbeat is a periodic synthetic test that checks whether important parts of the system are working.
+A synthetic scheduling workflow runs every 5 minutes in a dedicated test environment or tenant.
 
-The system will run a synthetic scheduling workflow every 5 minutes in a dedicated test environment or test tenant.
+The workflow:
 
-The heartbeat will:
+1. Creates a test interview request.
+2. Selects a test slot.
+3. Verifies the booking in PostgreSQL.
+4. Verifies creation of an outbox event.
+5. Checks background event processing.
+6. Checks email and calendar sandbox integrations.
+7. Cancels the test interview.
 
-1. Create a test interview request.
-2. Select a test slot.
-3. Verify that the booking is stored in PostgreSQL.
-4. Verify that an outbox event is created.
-5. Verify that background workers process the event.
-6. Verify that the email and calendar sandbox integrations respond.
-7. Verify that the test interview can be cancelled.
-
-If two consecutive heartbeat checks fail, the monitoring system raises an alert.
-
-Synthetic tests must use test data and sandbox providers so that real candidates and recruiters never receive test invitations.
+Two consecutive failures trigger an alert. Synthetic tests use test data and sandbox providers so real candidates and recruiters never receive test invitations.
 
 ## 9.5 Logging and Distributed Tracing
 
-The application will use structured logs with fields such as:
+Structured logs include:
 
-- Request ID.
-- Interview ID.
-- Event ID.
-- Worker ID.
-- Operation name.
-- Processing status.
-- Error category.
+- Request, interview, and event IDs.
+- Worker ID and operation name.
+- Processing status and error category.
 - Provider response category.
 
-A correlation ID will follow an operation from the API through the outbox relay, message queue, and background worker.
+A correlation ID follows each operation through the API, outbox relay, message queue, and background workers.
 
-Distributed tracing will help engineers identify slow database queries, queue delays, and external provider latency.
+Distributed traces help identify slow database queries, queue delays, and external provider latency.
 
-Logs must not contain passwords, authentication tokens, private calendar contents, or unnecessary candidate personal information.
+Logs must exclude passwords, authentication tokens, private calendar contents, and unnecessary candidate information.
 
 ## 9.6 Dashboards
 
-The engineering dashboard will display:
+The engineering dashboard displays:
 
-- Booking request volume.
-- Booking success and failure rates.
+- Booking volume, success rate, and failure rate.
 - API p95 and p99 latency.
 - PostgreSQL connection usage and query latency.
 - Queue depth and oldest-message age.
 - Worker throughput.
 - Reminder delivery timeliness.
 - Calendar synchronization status.
-- Retry and dead-letter queue counts.
+- Retry and dead-letter counts.
 - Redis availability and cache hit rate.
 
-The dashboard should help engineers identify whether a problem originates in the application, database, queue, worker, or external provider.
+These metrics help engineers identify whether a problem originates in the application, database, queue, workers, or an external provider.
 
 ## 9.7 Incident Response
 
 When a critical alert fires, the on-call engineer will:
 
 1. Acknowledge the alert and identify the affected service.
-2. Check dashboards, logs, and traces.
-3. Determine whether booking correctness or only background delivery is affected.
-4. Stop unsafe retries or disable a failing integration if necessary.
-5. Restore service using rollback, failover, or controlled worker recovery.
-6. Verify that bookings, reminders, and calendar records are consistent.
+2. Review dashboards, logs, and traces.
+3. Determine whether booking correctness or background delivery is affected.
+4. Stop unsafe retries or disable a failing integration when necessary.
+5. Restore service through rollback, failover, or controlled worker recovery.
+6. Verify booking, reminder, and calendar consistency.
 7. Communicate impact and recovery status to stakeholders.
-8. Complete a blameless post-incident review and record preventive actions.
+8. Complete a blameless post-incident review and document preventive actions.
 
 The primary objective is to protect interview booking correctness while restoring normal service.
-
-
-
-
