@@ -508,6 +508,7 @@ Stores scheduled reminder records.
 | interview_id | UUID | Related interview |
 | participant_id | UUID | Reminder recipient |
 | reminder_type | VARCHAR | 24-hour or 1-hour |
+| `interview_version` | INTEGER | Interview version for which this reminder was created. |
 | due_at_utc | TIMESTAMPTZ | Reminder delivery time |
 | status | VARCHAR | Pending, processing, sent, cancelled, or failed |
 | idempotency_key | VARCHAR | Unique delivery key |
