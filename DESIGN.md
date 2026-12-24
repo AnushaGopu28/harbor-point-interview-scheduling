@@ -667,6 +667,183 @@ If any required operation fails, the transaction rolls back.
 
 This ensures that the interview record and its corresponding outbox event are saved together.
 
+# 7. Time Zones, Reminders, and Calendar Synchronization
+
+## 7.1 Handling Multiple Time Zones
+
+Harbor Point Staffing has recruiters, candidates, and hiring managers in different time zones.
+
+The system must store interview times consistently while displaying them in each participant's local time.
+
+The database will store interview start and end times as UTC timestamps using PostgreSQL `TIMESTAMPTZ`.
+
+Each participant's preferred time zone will be stored using an IANA time-zone identifier.
+
+Examples:
+
+- `America/New_York`
+- `America/Chicago`
+- `America/Los_Angeles`
+- `Europe/London`
+
+When a candidate selects an interview time, the frontend displays the proposed time in the candidate's local time zone. The backend converts the selected instant to UTC before storing it.
+
+The recruiter and hiring manager see the same interview instant converted to their respective local time zones.
+
+This prevents misunderstandings when participants are located in different regions.
+
+## 7.2 Daylight Saving Time
+
+Daylight Saving Time creates two special situations:
+
+- Some local clock times do not exist when clocks move forward.
+- Some local clock times occur twice when clocks move backward.
+
+The application must use a time-zone-aware library and IANA time-zone database rather than manually adding or subtracting fixed UTC offsets.
+
+When a user enters an ambiguous or nonexistent local time, the application must ask for clarification or apply a clearly documented selection rule.
+
+The stored UTC instant remains the authoritative interview time.
+
+## 7.3 Reminder Scheduling
+
+Each confirmed interview creates six logical reminder records:
+
+- Candidate: 24-hour reminder.
+- Candidate: 1-hour reminder.
+- Recruiter: 24-hour reminder.
+- Recruiter: 1-hour reminder.
+- Hiring manager: 24-hour reminder.
+- Hiring manager: 1-hour reminder.
+
+The reminder due times are calculated from the interview's UTC start time.
+
+For this design, "24 hours before" means exactly 24 elapsed hours before the scheduled UTC instant. It does not mean the same local clock time on the previous calendar day.
+
+For example, if an interview begins at 15:00 UTC, the 24-hour reminder is due at 15:00 UTC on the previous day, and the 1-hour reminder is due at 14:00 UTC on the interview day.
+
+The reminder is then displayed and delivered using the recipient's preferred time-zone settings.
+
+## 7.4 Preventing Duplicate Reminders
+
+Distributed systems can retry tasks when workers fail. A worker may also crash after sending an email but before recording that the provider accepted it.
+
+This creates a risk of duplicate reminders.
+
+The system uses idempotency to reduce this risk.
+
+Each reminder has a stable logical identity based on:
+
+- Interview ID.
+- Participant ID.
+- Reminder type.
+- Interview version.
+
+A unique database constraint prevents the creation of duplicate logical reminder records.
+
+The email worker uses a stable idempotency key when calling a provider that supports idempotent message submission.
+
+If the same operation is retried with the same key, a provider with suitable idempotency support can avoid creating another delivery.
+
+The worker records the provider's message identifier and delivery status.
+
+**Exactly-once delivery limitation:** It is not possible to guarantee exactly-once email delivery across every external provider. If a provider accepts an email and the worker crashes before recording success, the system may not know whether the email was delivered.
+
+Where provider idempotency or delivery lookup is unavailable, the system provides at-least-once processing and accepts that a rare duplicate email may occur. This limitation is monitored and documented rather than promising impossible guarantees.
+
+## 7.5 Worker Processing and Recovery
+
+Workers process due reminders using short database transactions.
+
+A worker claims eligible reminder records using PostgreSQL row locking, such as `FOR UPDATE SKIP LOCKED`.
+
+The worker should not hold a database transaction open while waiting for an external email provider.
+
+A typical flow is:
+
+1. Find due pending reminders.
+2. Claim a reminder and mark it as processing.
+3. Commit the claim.
+4. Submit the email using the stable idempotency key.
+5. Record the provider response and message identifier.
+6. Mark the reminder as sent or schedule a retry.
+
+If a worker crashes, a recovery process identifies processing records whose claim or lease has expired.
+
+Those records can be safely retried according to the provider's idempotency capabilities.
+
+Temporary failures use exponential backoff with random jitter. Repeated failures move to a dead-letter queue for investigation.
+
+## 7.6 Rescheduling an Interview
+
+Rescheduling must update the interview and its reminders consistently.
+
+The process is:
+
+1. Authenticate the user and validate rescheduling permission.
+2. Check the requested new time for conflicts.
+3. Reserve the new time before releasing the old time.
+4. Update the interview start and end timestamps.
+5. Increase the interview version number.
+6. Cancel reminders associated with the previous version.
+7. Create new reminder records for the updated interview time.
+8. Insert outbox events for email and calendar updates.
+9. Commit the transaction.
+
+If the new time conflicts with another active interview, PostgreSQL rejects the update and the existing booking remains unchanged.
+
+Background workers compare the event's interview version with the current database version. Old reminder and calendar tasks are ignored or marked obsolete.
+
+## 7.7 Cancellation
+
+When an authorized user cancels an interview:
+
+1. The API validates the user's permissions.
+2. PostgreSQL updates the interview status to cancelled.
+3. Pending reminders are marked as cancelled.
+4. An audit event records who cancelled the interview.
+5. An outbox event is inserted in the same transaction.
+6. Background workers notify participants and request cancellation of the external calendar event.
+
+A cancelled interview is no longer considered an active reservation for future scheduling conflict checks.
+
+## 7.8 Calendar Synchronization
+
+Calendar synchronization is handled asynchronously by calendar workers.
+
+After an interview is confirmed, the worker creates a calendar event for the participants.
+
+The system stores the external provider event identifier in the `calendar_sync` table.
+
+When an interview is rescheduled, the worker updates the existing calendar event rather than creating an unrelated duplicate event.
+
+When an interview is cancelled, the worker requests cancellation or deletion of the external event according to the provider's API.
+
+Each calendar task includes the interview ID and version number.
+
+Before applying a task, the worker checks that the event is still relevant to the current interview state.
+
+This prevents an older rescheduling task from overwriting a newer interview time.
+
+## 7.9 Calendar Provider Outages
+
+Calendar providers are external dependencies and may become temporarily unavailable.
+
+The system uses:
+
+- Request timeouts.
+- Exponential retry delays.
+- Random jitter.
+- Circuit breakers.
+- Dead-letter handling.
+- Periodic reconciliation.
+
+A calendar provider outage must not undo a valid booking in PostgreSQL.
+
+The recruiter dashboard displays the interview as confirmed while separately showing calendar synchronization as pending or failed.
+
+When the provider recovers, workers retry outstanding tasks and reconcile the external event state with the current interview record.
+
 
 
 
