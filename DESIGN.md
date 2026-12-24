@@ -120,3 +120,122 @@ Sensitive information and access tokens are excluded from application logs.
 Important scheduling actions are recorded in an audit table.
 
 Data retention and deletion follow the organization's approved policies.
+
+# 4. Workload Estimates
+
+Workload estimates help determine whether the proposed architecture can handle normal and peak traffic. The calculations below use the workload supplied in the project scenario.
+
+## 4.1 Given Workload
+
+| Metric | Value |
+|---|---:|
+| Daily active users | 400,000 |
+| Monday peak platform traffic | 460 requests/second |
+| Applications per day | 60,000 |
+| Interviews per week | 8,000 |
+| Participants per interview | 3 |
+| Reminders per participant | 2 |
+| Reminder times | 24 hours and 1 hour before the interview |
+
+The interview scheduling service handles only a portion of the platform's total requests. Therefore, the 460 requests per second should not be treated as 460 booking requests per second.
+
+## 4.2 Booking Request Rate
+
+There are 8,000 interviews per week.
+
+There are 604,800 seconds in one week.
+
+**Average booking rate:**
+
+8,000 / 604,800 = 0.0132 bookings per second.
+
+This is approximately one booking every 76 seconds.
+
+For planning purposes, assume the busiest period is five times the weekly average.
+
+**Estimated peak booking rate:**
+
+0.0132 × 5 = 0.066 bookings per second.
+
+This is still less than one booking per second.
+
+The five-times peak factor is a planning assumption, not a measured traffic pattern. Actual production traffic should be monitored and the estimate updated.
+
+## 4.3 Reminder Email Rate
+
+Each confirmed interview has three participants:
+
+1. Candidate.
+2. Recruiter.
+3. Client hiring manager.
+
+Each participant receives two reminders:
+
+- One reminder 24 hours before the interview.
+- One reminder 1 hour before the interview.
+
+Therefore:
+
+3 participants × 2 reminders = 6 reminder emails per interview.
+
+**Weekly reminder volume:**
+
+8,000 interviews × 6 emails = 48,000 reminder emails per week.
+
+**Average reminder email rate:**
+
+48,000 / 604,800 = 0.0794 emails per second.
+
+**Estimated peak reminder email rate:**
+
+0.0794 × 5 = 0.397 emails per second.
+
+The reminder service can comfortably handle this estimated workload with a small worker pool. Workers can be scaled horizontally if queue depth increases.
+
+These estimates count reminder messages only. Initial calendar invitations, rescheduling notifications, cancellations, and other transactional emails create additional traffic.
+
+## 4.4 Yearly Data Storage Estimate
+
+Assume the system creates approximately 20 KB of logical scheduling data per interview. This includes:
+
+- Interview record.
+- Participant references.
+- Reminder records.
+- Delivery status information.
+- Audit metadata.
+
+**Annual interview volume:**
+
+8,000 × 52 = 416,000 interviews per year.
+
+**Logical storage:**
+
+416,000 × 20 KB = 8,320,000 KB.
+
+Approximately 8.32 GB of logical data per year using decimal units.
+
+Allowing approximately twice that amount for indexes, metadata, and database overhead:
+
+8.32 GB × 2 = 16.64 GB.
+
+The estimated annual database storage growth is therefore approximately **17 GB per year**.
+
+This estimate excludes email bodies, calendar-provider storage, attachments, database backups, and unrelated Harbor Point Jobs data. Actual storage should be measured after launch.
+
+## 4.5 Capacity and Scaling Decision
+
+The calculated booking and reminder rates are relatively low compared with the overall platform traffic.
+
+The initial design will therefore use:
+
+- A stateless scheduling API that can run on multiple application instances.
+- One highly available PostgreSQL primary database with a standby replica.
+- A durable queue for asynchronous work.
+- A small pool of background workers.
+- Horizontal scaling of workers when queue age or queue depth increases.
+
+Database sharding is not justified for the initial workload. It would introduce additional operational complexity, including cross-shard queries and more difficult consistency management.
+
+The system should first scale through appropriate indexes, query optimization, connection pooling, and additional stateless application instances. Sharding can be reconsidered if measured database capacity becomes a bottleneck.
+
+
