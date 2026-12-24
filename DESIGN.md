@@ -565,6 +565,7 @@ WHERE status = 'pending';
 The partial index reduces the number of reminder records workers must examine.
 
 Additional indexes will support foreign-key lookups and other common operations. Indexes will be reviewed using PostgreSQL `EXPLAIN ANALYZE` with representative query workloads. Indexes improve read performance but add storage and write overhead, so unnecessary indexes will be avoided.
+
 ### 6.4 Preventing Double Booking
 
 Preventing overlapping interviews is a critical correctness requirement. Two booking requests may arrive at nearly the same time, so checking availability only in application code is not sufficient. Both requests could see the same slot as available and attempt to reserve it.
@@ -610,6 +611,35 @@ The first constraint prevents a candidate from having overlapping active intervi
 If two requests attempt to reserve conflicting times simultaneously, PostgreSQL enforces the constraints and rejects one of them. The scheduling API catches the database conflict and returns HTTP `409 Conflict`, asking the user to select another time.
 
 This makes the database, rather than an application-level availability check, the final authority for preventing double booking. The team must also verify that the managed PostgreSQL service supports the `btree_gist` extension before deployment.
+
+Also enforce valid scheduling data with `NOT NULL` and `CHECK` constraints:
+
+```sql
+ALTER TABLE interviews
+ALTER COLUMN candidate_id SET NOT NULL,
+ALTER COLUMN hiring_manager_id SET NOT NULL,
+ALTER COLUMN recruiter_id SET NOT NULL,
+ALTER COLUMN starts_at_utc SET NOT NULL,
+ALTER COLUMN ends_at_utc SET NOT NULL;
+
+ALTER TABLE interviews
+ADD CONSTRAINT valid_interview_duration
+CHECK (ends_at_utc > starts_at_utc);
+```
+
+To prevent recruiters from being assigned overlapping interviews, add a third exclusion constraint:
+
+```sql
+ALTER TABLE interviews
+ADD CONSTRAINT no_recruiter_overlap
+EXCLUDE USING gist (
+    recruiter_id WITH =,
+    interview_period WITH &&
+)
+WHERE (status IN ('pending_confirmation', 'confirmed'));
+```
+
+Together, these constraints protect candidate, hiring manager, and recruiter schedules at the database level.
 
 ## 6.5 Booking Transaction
 
